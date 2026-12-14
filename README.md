@@ -1,10 +1,10 @@
 # MaxShot
 
-MaxShot is a Rust and GTK 4 screenshot tool for Wayland. Select a region across multiple monitors, add arrows or notes, and copy or save the result as a PNG.
+MaxShot — скриншотер на Rust и GTK 4 для Wayland. Выделите область, добавьте стрелки или пометки и скопируйте или сохраните снимок в PNG. Область может пересекать границу мониторов.
 
-## Install on Fedora or Ubuntu
+## Установка на Fedora и Ubuntu
 
-Use Fedora Workstation or Ubuntu Desktop 24.04 or later in a Wayland session. Clone the repository and run the installer as your regular user.
+Скрипт рассчитан на Fedora Workstation и Ubuntu Desktop 24.04 или новее в сеансе Wayland. Клонируйте репозиторий и запустите установщик от своего пользователя.
 
 ```sh
 git clone https://github.com/enstergard/MaxShot.git
@@ -12,37 +12,39 @@ cd MaxShot
 ./scripts/install-local.sh
 ```
 
-The installer uses `sudo` if system packages are missing. It installs or reuses a Rust toolchain, builds MaxShot from `Cargo.lock`, and adds it to your applications menu. The binary is installed at `~/.local/bin/maxshot`. If you already have the system dependencies, run `./scripts/install-local.sh --skip-system-deps`.
+Установщик использует `sudo`, если нужно поставить системные пакеты. Он проверяет наличие Rust, при необходимости устанавливает его, собирает MaxShot по `Cargo.lock` и добавляет приложение в меню. Бинарный файл находится в `~/.local/bin/maxshot`. Если системные зависимости уже установлены, можно запустить `./scripts/install-local.sh --skip-system-deps`.
 
-On the first launch in GNOME, grant the system screenshot request. With a saved per-app grant, MaxShot captures a single frame through Mutter and PipeWire without the GNOME screenshot flash. On older GNOME portal versions, MaxShot uses the screenshot portal when a per-app grant is unavailable. The system may flash during a portal capture. On supported Wayland compositors such as Sway, MaxShot uses `grim` when it is available.
+При первом запуске в GNOME подтвердите системный запрос на захват экрана. Если GNOME сохраняет разрешение отдельно для MaxShot, приложение получает кадр через Mutter и PipeWire без вспышки. Если старый портал GNOME не выдаёт отдельное разрешение, MaxShot захватывает экран через этот портал. При таком захвате возможна системная вспышка. На Sway и других совместимых композиторах MaxShot использует `grim`, если он установлен.
 
-## Capture and annotate
+## Выделение области по Print Screen
 
-Launch MaxShot and drag over the part of the desktop you want to capture. The selection can cross monitor boundaries. Use the all-screens button or `Ctrl+A` to select the entire desktop. Select a new region to start with a clean set of annotations.
+1. В GNOME откройте **Настройки → Клавиатура → Просмотр и настройка сочетаний → Снимки экрана** и освободите `Print Screen` у пункта «Сделать снимок экрана интерактивно».
+2. В **Пользовательских сочетаниях** добавьте «MaxShot — область». В поле команды укажите полный путь к бинарнику, например `/home/имя/.local/bin/maxshot`. Если вы уже добавили `--region` к команде, она тоже открывает выделение MaxShot.
+3. Назначьте этому сочетанию `Print Screen`.
 
-| Shortcut | Action |
+Для захвата всех мониторов отдельным сочетанием добавьте `--full` к команде MaxShot и назначьте ей свободные клавиши.
+
+## Захват и пометки
+
+При запуске MaxShot затеняет все мониторы. Потяните мышью от одного угла нужной области к другому. Выделение может пересекать границу экранов. Кнопка «Все экраны» и `Ctrl+A` выделяют весь рабочий стол, а `S` снова включает выбор области. При запуске через ярлык GNOME есть короткая пауза для закрытия меню. Команда из терминала или пользовательского сочетания начинает захват сразу.
+
+После выделения активируется стрелка. Курсор на холсте показывает выбранный инструмент. Чтобы добавить текст, выберите `T`, щёлкните в выделенной области и нажмите `Enter` после ввода. Толщину можно менять колёсиком над холстом. Цвет выбирается на панели. При повторном выборе области или выделении всех экранов пометки и история предыдущего выделения сбрасываются.
+
+| Клавиши | Действие |
 | --- | --- |
-| `S` / `Ctrl+A` | Select a new region / select all monitors |
-| `A` / `P` / `R` | Arrow / pencil / rectangle |
-| `M` / `T` | Marker / text |
-| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
-| `Ctrl+C` or `Enter` | Copy the PNG |
-| `Ctrl+S` | Save the PNG |
-| `Esc` | Close the capture |
-
-Use the color swatches on the toolbar and the mouse wheel over the canvas to adjust line width. To add text, press `T`, click inside the selection, type, and press `Enter`.
-
-Capture and editing run locally. On GNOME, launches from the application menu wait briefly for the menu to close. If the compositor provides no persistent clipboard storage, MaxShot keeps the copied image available in the background until the clipboard changes.
+| `S` / `Ctrl+A` | Выделить область заново / выделить весь рабочий стол |
+| `A` / `P` / `R` | Стрелка / карандаш / прямоугольник |
+| `M` / `T` | Маркер / текст |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Отменить / повторить пометку |
+| `Ctrl+C` или `Enter` | Скопировать PNG в буфер обмена |
+| `Ctrl+S` | Сохранить PNG |
+| `Esc` | Закрыть захват |
 
 ```sh
-~/.local/bin/maxshot                    # Select a region
-~/.local/bin/maxshot --full             # Open the editor with all monitors selected
-~/.local/bin/maxshot --full desktop.png # Save all monitors directly to a new file
-~/.local/bin/maxshot --open desktop.png # Annotate an existing PNG
+~/.local/bin/maxshot                    # выделить область в MaxShot
+~/.local/bin/maxshot --full             # открыть редактор с выделением всех мониторов
+~/.local/bin/maxshot --full desktop.png # сохранить весь рабочий стол без редактора
+~/.local/bin/maxshot --open desktop.png  # редактировать готовый PNG
 ```
 
-## Bind Print Screen in GNOME
-
-1. Open **Settings → Keyboard → View and Customize Shortcuts → Screenshots**. Remove `Print Screen` from GNOME's interactive screenshot shortcut.
-2. Add a **Custom Shortcut** with the full path to MaxShot, such as `/home/alex/.local/bin/maxshot`.
-3. Assign `Print Screen` to the new shortcut. For full-desktop capture, add `--full` to a separate shortcut.
+Захват и обработка выполняются локально. Если композитор не сохраняет содержимое буфера обмена, после копирования MaxShot остаётся в фоне до следующей смены буфера.
