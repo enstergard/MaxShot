@@ -1,0 +1,9 @@
+/target/
+/README_ru.md
+/desktop.png
+/.idea/
+/.vscode/
+.DS_Store
+*.swp
+*.swo
+*~

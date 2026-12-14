@@ -1,0 +1,809 @@
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::{Rc, Weak},
+};
+
+use anyhow::Result;
+use gtk::{gdk, gio, glib, prelude::*};
+
+use crate::{
+    capture::Layout,
+    document::{COLORS, Document, Tool},
+    geometry::{Point, Rect, View},
+};
+
+struct Editor {
+    doc: RefCell<Document>,
+    views: RefCell<Vec<EditorView>>,
+    cursors: HashMap<Tool, gdk::Cursor>,
+    loop_: glib::MainLoop,
+    clipboard_owner: Cell<bool>,
+    saving: Cell<bool>,
+}
+
+struct EditorView {
+    window: gtk::Window,
+    canvas: gtk::DrawingArea,
+    hint: gtk::Label,
+    tools: Vec<(Tool, gtk::Button)>,
+    colors: Vec<gtk::Button>,
+    width: gtk::SpinButton,
+    undo: gtk::Button,
+    redo: gtk::Button,
+    copy: gtk::Button,
+    save: gtk::Button,
+    text: gtk::Popover,
+}
+
+#[derive(Clone, Copy)]
+struct Screen {
+    desktop: Rect,
+    monitor: Rect,
+}
+
+const TOOLS: [(Tool, &str, &str); 6] = [
+    (Tool::Select, "⌗", "Выделение · S"),
+    (Tool::Arrow, "↗", "Стрелка · A"),
+    (Tool::Pen, "✎", "Карандаш · P"),
+    (Tool::Rectangle, "□", "Прямоугольник · R"),
+    (Tool::Marker, "▰", "Маркер · M"),
+    (Tool::Text, "T", "Текст · T"),
+];
+
+const CSS: &str = "
+.maxshot-bar, .maxshot-hint {
+  background: #171d29; color: #f3f6fb;
+  border: 1px solid #3b465b; border-radius: 14px;
+  box-shadow: 0 4px 18px alpha(black, .32);
+}
+.maxshot-bar { padding: 6px; }
+.maxshot-hint { padding: 8px 14px; font-size: 13px; }
+.maxshot-bar button { min-width: 24px; min-height: 28px; padding: 2px 6px;
+  background: transparent; color: #f3f6fb; border: 1px solid transparent; border-radius: 8px;
+  box-shadow: none; }
+.maxshot-bar button:hover { background: #303b50; }
+.maxshot-bar button:disabled { color: #748198; }
+.maxshot-bar .current { background: #274c5b; border-color: #69d6e8; }
+.maxshot-bar .tool { font-size: 19px; font-weight: bold; }
+.maxshot-bar .swatch { min-width: 18px; min-height: 24px; padding: 2px 3px; }
+.maxshot-bar .swatch label { font-size: 17px; }
+.maxshot-bar separator { background: #3b465b; margin: 4px; }
+.maxshot-bar .accent { min-width: 32px; background: #92e4ec; color: #101a26; }
+.maxshot-bar .accent:hover { background: #bdedf2; }
+.maxshot-bar .accent:disabled { background: #303b50; color: #9cabc0; }
+";
+
+pub fn run(doc: Document, layout: Option<Layout>, display: &gdk::Display) -> Result<()> {
+    let css = gtk::CssProvider::new();
+    css.load_from_data(CSS);
+    gtk::style_context_add_provider_for_display(
+        display,
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    let cursors = TOOLS
+        .into_iter()
+        .map(|(tool, _, _)| Ok((tool, tool_cursor(tool)?)))
+        .collect::<Result<_>>()?;
+    let editor = Rc::new(Editor {
+        doc: RefCell::new(doc),
+        views: RefCell::new(Vec::new()),
+        cursors,
+        loop_: glib::MainLoop::new(None, false),
+        clipboard_owner: Cell::new(false),
+        saving: Cell::new(false),
+    });
+    if let Some(layout) = layout {
+        for (monitor, geometry) in layout.monitors {
+            let screen = Screen {
+                desktop: layout.bounds,
+                monitor: geometry,
+            };
+            let view = editor.make_view(Some(screen));
+            view.window.fullscreen_on_monitor(&monitor);
+            let weak = Rc::downgrade(&editor);
+            monitor.connect_notify_local(Some("geometry"), move |_, _| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.loop_.quit();
+                }
+            });
+            editor.views.borrow_mut().push(view);
+        }
+        let weak = Rc::downgrade(&editor);
+        display.monitors().connect_items_changed(move |_, _, _, _| {
+            if let Some(editor) = weak.upgrade() {
+                editor.loop_.quit();
+            }
+        });
+    } else {
+        let view = editor.make_view(None);
+        view.window.set_default_size(1120, 720);
+        editor.views.borrow_mut().push(view);
+    }
+    editor.refresh();
+    for view in editor.views.borrow().iter() {
+        view.window.present();
+        view.canvas.grab_focus();
+    }
+    editor.loop_.run();
+    for view in editor.views.borrow_mut().drain(..) {
+        view.text.unparent();
+        view.window.destroy();
+    }
+    let copied = editor.clipboard_owner.get();
+    drop(editor);
+    if copied {
+        keep_clipboard(&display.clipboard());
+    }
+    Ok(())
+}
+
+impl Editor {
+    fn make_view(self: &Rc<Self>, screen: Option<Screen>) -> EditorView {
+        let window = gtk::Window::builder()
+            .title("MaxShot")
+            .decorated(screen.is_none())
+            .build();
+        let canvas = gtk::DrawingArea::builder()
+            .focusable(true)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&canvas));
+        window.set_child(Some(&overlay));
+        let hint = gtk::Label::builder()
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Start)
+            .margin_top(18)
+            .can_target(false)
+            .css_classes(["maxshot-hint"])
+            .build();
+        overlay.add_overlay(&hint);
+        let bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(2)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::End)
+            .margin_bottom(18)
+            .css_classes(["maxshot-bar"])
+            .build();
+        overlay.add_overlay(&bar);
+
+        let mut tools = Vec::new();
+        for (tool, icon, name) in TOOLS {
+            let button = button(&bar, icon, name);
+            button.add_css_class("tool");
+            self.action(&button, move |editor, _| editor.select_tool(tool));
+            tools.push((tool, button));
+        }
+        let all = if screen.is_some() {
+            button(&bar, "Все экраны", "Выделить все мониторы · Ctrl+A")
+        } else {
+            icon_button(
+                &bar,
+                "view-fullscreen-symbolic",
+                "Выделить весь снимок · Ctrl+A",
+            )
+        };
+        self.action(&all, |editor, _| editor.select_all());
+        separator(&bar);
+        let mut colors = Vec::new();
+        let names = ["Красный", "Жёлтый", "Зелёный", "Синий", "Белый", "Чёрный"];
+        for (id, (r, g, b)) in COLORS.into_iter().enumerate() {
+            let item = button(&bar, "", names[id]);
+            let label = gtk::Label::new(None);
+            label.set_markup(&format!(
+                "<span foreground=\"#{:02x}{:02x}{:02x}\">●</span>",
+                (r * 255.) as u8,
+                (g * 255.) as u8,
+                (b * 255.) as u8
+            ));
+            item.set_child(Some(&label));
+            item.add_css_class("swatch");
+            self.action(&item, move |editor, _| {
+                editor.doc.borrow_mut().color = id;
+                editor.refresh();
+            });
+            colors.push(item);
+        }
+        let width = gtk::SpinButton::with_range(1., 32., 1.);
+        width.set_width_chars(2);
+        width.set_tooltip_text(Some("Толщина · колёсико мыши"));
+        bar.append(&width);
+        let weak = Rc::downgrade(self);
+        width.connect_value_changed(move |field| {
+            if let Some(editor) = weak.upgrade() {
+                let changed = editor.doc.borrow().width != field.value();
+                if changed {
+                    editor.doc.borrow_mut().width = field.value();
+                    editor.refresh();
+                }
+            }
+        });
+        separator(&bar);
+        let undo = icon_button(&bar, "edit-undo-symbolic", "Отменить · Ctrl+Z");
+        self.action(&undo, |editor, _| editor.history(false));
+        let redo = icon_button(&bar, "edit-redo-symbolic", "Повторить · Ctrl+Shift+Z");
+        self.action(&redo, |editor, _| editor.history(true));
+        let copy = icon_button(
+            &bar,
+            "edit-copy-symbolic",
+            "Копировать снимок · Ctrl+C / Enter",
+        );
+        copy.add_css_class("accent");
+        self.action(&copy, |editor, window| editor.copy(window));
+        let save = icon_button(&bar, "document-save-symbolic", "Сохранить PNG · Ctrl+S");
+        self.action(&save, |editor, window| editor.save(window));
+        let close = icon_button(&bar, "window-close-symbolic", "Закрыть · Esc");
+        self.action(&close, |editor, _| editor.loop_.quit());
+
+        let input = gtk::Entry::builder()
+            .placeholder_text("Пометка")
+            .max_length(240)
+            .width_chars(24)
+            .build();
+        let text = gtk::Popover::builder()
+            .child(&input)
+            .has_arrow(true)
+            .build();
+        text.set_parent(&canvas);
+        let pending_text = Rc::new(Cell::new(None));
+        text.connect_closed({
+            let pending = pending_text.clone();
+            move |_| pending.set(None)
+        });
+        input.connect_activate({
+            let weak = Rc::downgrade(self);
+            let text = text.downgrade();
+            let pending = pending_text.clone();
+            move |entry| {
+                if let Some(editor) = weak.upgrade() {
+                    if let Some(point) = pending.take() {
+                        editor.doc.borrow_mut().add_text(point, &entry.text());
+                    }
+                    editor.refresh();
+                }
+                if let Some(text) = text.upgrade() {
+                    text.popdown();
+                }
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        canvas.set_draw_func(move |_, cr, w, h| {
+            if let Some(editor) = weak.upgrade() {
+                let doc = editor.doc.borrow();
+                let view = make_view(doc.bounds, screen, w, h);
+                if let Err(error) = doc.preview(cr, view) {
+                    eprintln!("MaxShot: {error:#}");
+                }
+            }
+        });
+        self.attach_drag(&canvas, screen, &text, &input, pending_text);
+        self.attach_keys(&window);
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let weak = Rc::downgrade(self);
+        scroll.connect_scroll(move |_, _, dy| {
+            if let Some(editor) = weak.upgrade() {
+                let width = editor.doc.borrow().width;
+                editor.doc.borrow_mut().width = (width - dy.signum()).clamp(1., 32.);
+                editor.refresh();
+            }
+            glib::Propagation::Stop
+        });
+        canvas.add_controller(scroll);
+        let weak = Rc::downgrade(self);
+        window.connect_close_request(move |_| {
+            if let Some(editor) = weak.upgrade() {
+                editor.loop_.quit();
+            }
+            glib::Propagation::Stop
+        });
+        EditorView {
+            window,
+            canvas,
+            hint,
+            tools,
+            colors,
+            width,
+            undo,
+            redo,
+            copy,
+            save,
+            text,
+        }
+    }
+
+    fn action(
+        self: &Rc<Self>,
+        button: &gtk::Button,
+        action: impl Fn(&Rc<Editor>, &gtk::Window) + 'static,
+    ) {
+        let weak = Rc::downgrade(self);
+        button.connect_clicked(move |button| {
+            if let (Some(editor), Some(window)) =
+                (weak.upgrade(), button.root().and_downcast::<gtk::Window>())
+            {
+                action(&editor, &window);
+            }
+        });
+    }
+
+    fn attach_drag(
+        self: &Rc<Self>,
+        canvas: &gtk::DrawingArea,
+        screen: Option<Screen>,
+        text: &gtk::Popover,
+        input: &gtk::Entry,
+        pending: Rc<Cell<Option<Point>>>,
+    ) {
+        let drag = gtk::GestureDrag::builder()
+            .button(gdk::BUTTON_PRIMARY)
+            .build();
+        let start = Rc::new(Cell::new(None::<(View, f64, f64, bool)>));
+        drag.connect_drag_begin({
+            let weak = Rc::downgrade(self);
+            let start = start.clone();
+            move |gesture, x, y| {
+                let (Some(editor), Some(canvas)) = (weak.upgrade(), gesture.widget()) else {
+                    return;
+                };
+                canvas.grab_focus();
+                let mut doc = editor.doc.borrow_mut();
+                let view = make_view(doc.bounds, screen, canvas.width(), canvas.height());
+                let point = view.point(x, y);
+                let is_text = doc.tool == Tool::Text
+                    && doc.selection.is_some_and(|rect| rect.contains(point));
+                if is_text || doc.begin(point) {
+                    start.set(Some((view, x, y, is_text)));
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                }
+            }
+        });
+        drag.connect_drag_update({
+            let weak = Rc::downgrade(self);
+            let start = start.clone();
+            move |_, dx, dy| {
+                if let (Some(editor), Some((view, x, y, false))) = (weak.upgrade(), start.get()) {
+                    editor.doc.borrow_mut().update(view.point(x + dx, y + dy));
+                    editor.redraw();
+                }
+            }
+        });
+        drag.connect_drag_end({
+            let weak = Rc::downgrade(self);
+            let start = start.clone();
+            let text = text.downgrade();
+            let input = input.downgrade();
+            move |_, dx, dy| {
+                let (Some(editor), Some((view, x, y, is_text))) = (weak.upgrade(), start.take())
+                else {
+                    return;
+                };
+                if is_text {
+                    if let (Some(text), Some(input)) = (text.upgrade(), input.upgrade()) {
+                        pending.set(Some(view.point(x, y)));
+                        input.set_text("");
+                        text.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                        text.popup();
+                        input.grab_focus();
+                    }
+                } else {
+                    editor.doc.borrow_mut().finish(view.point(x + dx, y + dy));
+                    editor.refresh();
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        drag.connect_cancel(move |_, _| {
+            if let (Some(_), Some(editor)) = (start.take(), weak.upgrade()) {
+                editor.doc.borrow_mut().cancel_drag();
+                editor.refresh();
+            }
+        });
+        canvas.add_controller(drag);
+    }
+
+    fn attach_keys(self: &Rc<Self>, window: &gtk::Window) {
+        let keys = gtk::EventControllerKey::new();
+        let weak: Weak<Self> = Rc::downgrade(self);
+        keys.connect_key_pressed(move |control, key, _, mods| {
+            let (Some(editor), Some(window)) = (
+                weak.upgrade(),
+                control.widget().and_downcast::<gtk::Window>(),
+            ) else {
+                return glib::Propagation::Proceed;
+            };
+            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            if let Some(focus) = gtk::prelude::GtkWindowExt::focus(&window) {
+                if focus.is::<gtk::Text>()
+                    || focus.is::<gtk::Entry>()
+                    || focus.is::<gtk::SpinButton>()
+                {
+                    if key == gdk::Key::Escape {
+                        if let Some(popover) = focus
+                            .ancestor(gtk::Popover::static_type())
+                            .and_downcast::<gtk::Popover>()
+                        {
+                            popover.popdown();
+                        } else {
+                            editor.loop_.quit();
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                    return glib::Propagation::Proceed;
+                }
+            }
+            let ch = key
+                .to_unicode()
+                .and_then(|letter| letter.to_lowercase().next());
+            match (ctrl, ch, key) {
+                (_, _, gdk::Key::Escape) => editor.loop_.quit(),
+                (true, Some('c' | 'с'), _) | (false, _, gdk::Key::Return | gdk::Key::KP_Enter) => {
+                    editor.copy(&window)
+                }
+                (true, Some('s' | 'ы'), _) => editor.save(&window),
+                (true, Some('z' | 'я'), _) => editor.history(shift),
+                (true, Some('y' | 'н'), _) => editor.history(true),
+                (true, Some('a' | 'ф'), _) => editor.select_all(),
+                (false, Some('s' | 'ы'), _) => editor.select_tool(Tool::Select),
+                (false, Some('a' | 'ф'), _) => editor.select_tool(Tool::Arrow),
+                (false, Some('p' | 'з'), _) => editor.select_tool(Tool::Pen),
+                (false, Some('r' | 'к'), _) => editor.select_tool(Tool::Rectangle),
+                (false, Some('m' | 'ь'), _) => editor.select_tool(Tool::Marker),
+                (false, Some('t' | 'е'), _) => editor.select_tool(Tool::Text),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        window.add_controller(keys);
+    }
+
+    fn select_tool(&self, tool: Tool) {
+        self.doc.borrow_mut().select_tool(tool);
+        if tool != Tool::Text {
+            self.close_text_input();
+        }
+        self.refresh();
+    }
+
+    fn select_all(&self) {
+        self.doc.borrow_mut().select_all();
+        self.close_text_input();
+        self.refresh();
+    }
+
+    fn close_text_input(&self) {
+        for view in self.views.borrow().iter() {
+            if view.text.is_visible() {
+                view.text.popdown();
+            }
+        }
+    }
+
+    fn history(&self, redo: bool) {
+        let mut doc = self.doc.borrow_mut();
+        if redo {
+            doc.redo();
+        } else {
+            doc.undo();
+        }
+        drop(doc);
+        self.refresh();
+    }
+
+    fn redraw(&self) {
+        for view in self.views.borrow().iter() {
+            view.canvas.queue_draw();
+        }
+    }
+
+    fn refresh(&self) {
+        let (tool, selected, color, width, can_undo, can_redo) = {
+            let doc = self.doc.borrow();
+            (
+                doc.tool,
+                doc.selection,
+                doc.color,
+                doc.width,
+                doc.can_undo(),
+                doc.can_redo(),
+            )
+        };
+        for view in self.views.borrow().iter() {
+            view.canvas.set_cursor(self.cursors.get(&tool));
+            view.canvas.queue_draw();
+            let hint = match (selected, tool) {
+                (None, _) => "Выделите область мышью · Ctrl+A — выделить всё".to_owned(),
+                (Some(rect), Tool::Text) => format!(
+                    "{} × {} px · Щёлкните в области, чтобы добавить текст",
+                    rect.w, rect.h
+                ),
+                (Some(rect), _) => format!("{} × {} px", rect.w, rect.h),
+            };
+            view.hint.set_label(&hint);
+            for (id, button) in &view.tools {
+                current(button, *id == tool);
+                button.set_sensitive(*id == Tool::Select || selected.is_some());
+            }
+            for (id, button) in view.colors.iter().enumerate() {
+                current(button, id == color);
+            }
+            if view.width.value() != width {
+                view.width.set_value(width);
+            }
+            view.copy.set_sensitive(selected.is_some());
+            view.save
+                .set_sensitive(selected.is_some() && !self.saving.get());
+            view.undo.set_sensitive(can_undo);
+            view.redo.set_sensitive(can_redo);
+        }
+    }
+
+    fn copy(&self, window: &gtk::Window) {
+        if self.doc.borrow().selection.is_none() {
+            return;
+        }
+        let result = (|| -> Result<()> {
+            let png = self.doc.borrow().png()?;
+            let provider =
+                gdk::ContentProvider::for_bytes("image/png", &glib::Bytes::from_owned(png));
+            gtk::prelude::WidgetExt::display(window)
+                .clipboard()
+                .set_content(Some(&provider))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.clipboard_owner.set(true);
+                self.loop_.quit();
+            }
+            Err(error) => show_error(window, "Не удалось скопировать снимок", &error),
+        }
+    }
+
+    fn save(self: &Rc<Self>, window: &gtk::Window) {
+        if self.doc.borrow().selection.is_none() || self.saving.replace(true) {
+            return;
+        }
+        let png = match self.doc.borrow().png() {
+            Ok(png) => png,
+            Err(error) => {
+                self.saving.set(false);
+                show_error(window, "Не удалось подготовить снимок", &error);
+                return;
+            }
+        };
+        self.refresh();
+        let dialog = gtk::FileDialog::builder()
+            .title("Сохранить снимок как PNG")
+            .modal(true)
+            .initial_name(format!(
+                "MaxShot-{}.png",
+                glib::DateTime::now_local()
+                    .and_then(|now| now.format("%Y-%m-%d_%H-%M-%S"))
+                    .unwrap_or_else(|_| "screenshot".into())
+            ))
+            .build();
+        if let Some(folder) =
+            glib::user_special_dir(glib::UserDirectory::Pictures).filter(|dir| dir.is_dir())
+        {
+            dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+        }
+        let weak = Rc::downgrade(self);
+        let parent = window.downgrade();
+        dialog.save(Some(window), gio::Cancellable::NONE, move |result| {
+            let (Some(editor), Some(window)) = (weak.upgrade(), parent.upgrade()) else {
+                return;
+            };
+            editor.saving.set(false);
+            editor.refresh();
+            match result {
+                Ok(file) => match file.replace_contents(
+                    &png,
+                    None,
+                    false,
+                    gio::FileCreateFlags::PRIVATE,
+                    gio::Cancellable::NONE,
+                ) {
+                    Ok(_) => editor.loop_.quit(),
+                    Err(error) => show_error(&window, "Не удалось сохранить снимок", &error.into()),
+                },
+                Err(error)
+                    if !error.matches(gtk::DialogError::Dismissed)
+                        && !error.matches(gtk::DialogError::Cancelled) =>
+                {
+                    show_error(&window, "Не удалось открыть окно сохранения", &error.into());
+                }
+                Err(_) => {}
+            }
+        });
+    }
+}
+
+fn tool_cursor(tool: Tool) -> Result<gdk::Cursor> {
+    let (paths, hotspot, solid): (&[&[(f64, f64)]], _, _) = match tool {
+        Tool::Select => (
+            &[
+                &[(9.5, 3.5), (9.5, 6.5)],
+                &[(9.5, 12.5), (9.5, 15.5)],
+                &[(3.5, 9.5), (6.5, 9.5)],
+                &[(12.5, 9.5), (15.5, 9.5)],
+            ],
+            (9, 9),
+            false,
+        ),
+        Tool::Text => (
+            &[
+                &[(6.5, 3.5), (11.5, 3.5)],
+                &[(9.5, 3.5), (9.5, 14.5)],
+                &[(6.5, 14.5), (11.5, 14.5)],
+            ],
+            (9, 9),
+            false,
+        ),
+        Tool::Arrow => (
+            &[
+                &[(3.5, 10.5), (3.5, 3.5), (10.5, 3.5)],
+                &[(3.5, 3.5), (15.5, 15.5)],
+            ],
+            (3, 3),
+            false,
+        ),
+        Tool::Pen => (
+            &[&[
+                (3., 15.),
+                (4.2, 10.8),
+                (11.8, 3.2),
+                (14.8, 6.2),
+                (7.2, 13.8),
+            ]],
+            (3, 15),
+            true,
+        ),
+        Tool::Rectangle => (
+            &[&[(3.5, 4.5), (15.5, 4.5), (15.5, 14.5), (3.5, 14.5)]],
+            (3, 4),
+            false,
+        ),
+        Tool::Marker => (
+            &[&[
+                (4., 15.),
+                (3.8, 11.6),
+                (6., 9.4),
+                (7., 9.4),
+                (12.2, 4.2),
+                (15.8, 7.8),
+                (10.6, 13.),
+                (10.6, 14.),
+                (8.8, 15.8),
+            ]],
+            (4, 15),
+            true,
+        ),
+    };
+
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 19, 19)?;
+    let cr = cairo::Context::new(&surface)?;
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.set_line_cap(cairo::LineCap::Round);
+    for path in paths {
+        cr.move_to(path[0].0, path[0].1);
+        for &(x, y) in &path[1..] {
+            cr.line_to(x, y);
+        }
+        if solid || tool == Tool::Rectangle {
+            cr.close_path();
+        }
+    }
+    cr.set_source_rgb(0.08, 0.11, 0.16);
+    cr.set_line_width(if solid { 2.2 } else { 2.7 });
+    cr.stroke_preserve()?;
+    if tool == Tool::Marker {
+        cr.set_source_rgb(0.99, 0.84, 0.51);
+    } else {
+        cr.set_source_rgb(0.96, 0.98, 1.);
+    }
+    if solid {
+        cr.fill()?;
+    } else {
+        cr.set_line_width(1.15);
+        cr.stroke()?;
+    }
+    let seam = match tool {
+        Tool::Pen => Some(((10., 5.), (13., 8.))),
+        Tool::Marker => Some(((6., 9.8), (9.9, 13.7))),
+        _ => None,
+    };
+    if let Some(((x1, y1), (x2, y2))) = seam {
+        cr.set_source_rgba(0.08, 0.11, 0.16, 0.8);
+        cr.set_line_width(1.);
+        cr.move_to(x1, y1);
+        cr.line_to(x2, y2);
+        cr.stroke()?;
+    }
+
+    let mut png = Vec::new();
+    surface.write_to_png(&mut png)?;
+    let texture = gdk::Texture::from_bytes(&glib::Bytes::from_owned(png))?;
+    Ok(gdk::Cursor::from_texture(
+        &texture, hotspot.0, hotspot.1, None,
+    ))
+}
+
+fn make_view(image: Rect, screen: Option<Screen>, width: i32, height: i32) -> View {
+    let widget = Rect::from_size(width.max(1).into(), height.max(1).into());
+    match screen {
+        Some(screen) => View::monitor(screen.desktop, screen.monitor, image, widget),
+        None => View::fit(image, widget),
+    }
+}
+
+fn button(bar: &gtk::Box, label: &str, tip: &str) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    add_button(bar, &button, tip);
+    button
+}
+
+fn icon_button(bar: &gtk::Box, icon: &str, tip: &str) -> gtk::Button {
+    let button = gtk::Button::from_icon_name(icon);
+    add_button(bar, &button, tip);
+    button
+}
+
+fn add_button(bar: &gtk::Box, button: &gtk::Button, tip: &str) {
+    button.set_tooltip_text(Some(tip));
+    button.set_focus_on_click(false);
+    button.update_property(&[gtk::accessible::Property::Label(tip)]);
+    bar.append(button);
+}
+
+fn separator(bar: &gtk::Box) {
+    bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+}
+
+fn current(button: &gtk::Button, selected: bool) {
+    if selected {
+        button.add_css_class("current");
+    } else {
+        button.remove_css_class("current");
+    }
+}
+
+fn show_error(window: &gtk::Window, message: &str, error: &anyhow::Error) {
+    gtk::AlertDialog::builder()
+        .message(message)
+        .detail(format!("{error:#}"))
+        .buttons(["Закрыть"])
+        .build()
+        .show(Some(window));
+}
+
+fn keep_clipboard(clipboard: &gdk::Clipboard) {
+    if !clipboard.is_local() {
+        return;
+    }
+    let loop_ = glib::MainLoop::new(None, false);
+    let owner = clipboard.connect_changed({
+        let loop_ = loop_.clone();
+        move |clipboard| {
+            if !clipboard.is_local() {
+                loop_.quit();
+            }
+        }
+    });
+    clipboard.store_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, {
+        let loop_ = loop_.clone();
+        move |result| {
+            if result.is_ok() {
+                loop_.quit();
+            }
+        }
+    });
+    // Wayland sessions without persistent clipboard storage keep this process as the data source.
+    loop_.run();
+    clipboard.disconnect(owner);
+}

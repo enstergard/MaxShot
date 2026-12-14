@@ -1,0 +1,13 @@
+[package]
+name = "maxshot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Wayland screenshot editor with multi-monitor selection"
+
+[dependencies]
+anyhow = "1"
+gtk = { package = "gtk4", version = "0.10", features = ["v4_10"] }
+cairo-rs = { version = "0.21", features = ["png"] }
+pangocairo = "0.21"
+tempfile = "3"
