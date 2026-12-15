@@ -14,6 +14,14 @@ pub enum Tool {
     Text,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextPointer {
+    Default,
+    Grab,
+    Grabbing,
+    Rotate,
+}
+
 pub const COLORS: [(f64, f64, f64); 6] = [
     (1., 0.26, 0.31),
     (1., 0.78, 0.18),
@@ -33,7 +41,10 @@ enum Shape {
     Arrow(Point, Point),
     Rectangle(Point, Point),
     Stroke(Vec<Point>, bool),
-    Text(Point, String),
+    Text {
+        transform: TextTransform,
+        layout: pango::Layout,
+    },
 }
 
 struct Mark {
@@ -42,7 +53,7 @@ struct Mark {
 }
 
 impl Mark {
-    fn draw(&self, cr: &Context) -> Result<()> {
+    fn draw(&self, cr: &Context, text_transform: Option<TextTransform>) -> Result<()> {
         let (r, g, b) = COLORS[self.ink.color];
         let width = self.ink.width;
         cr.set_source_rgb(r, g, b);
@@ -91,19 +102,18 @@ impl Mark {
                 }
                 cr.stroke()?;
             }
-            Shape::Text(at, text) => {
-                let layout = pangocairo::functions::create_layout(cr);
-                let mut font = pango::FontDescription::from_string("Sans Bold");
-                font.set_absolute_size((width * 4.5).clamp(15., 144.) * f64::from(pango::SCALE));
-                layout.set_font_description(Some(&font));
-                layout.set_text(text);
-                cr.move_to(at.x, at.y);
-                pangocairo::functions::layout_path(cr, &layout);
-                cr.set_source_rgba(0., 0., 0., 0.8);
-                cr.set_line_width(3.);
-                cr.stroke_preserve()?;
-                cr.set_source_rgb(r, g, b);
+            Shape::Text { transform, layout } => {
+                let transform = text_transform.unwrap_or(*transform);
+                let h = transform.frame.h / 2.;
+                let w = transform.frame.w / 2.;
+                cr.save()?;
+                transform.apply(cr);
+                cr.rectangle(-w, -h, 2. * w, 2. * h);
+                cr.clip();
+                cr.move_to(TEXT_PADDING - w, TEXT_PADDING - h);
+                pangocairo::functions::layout_path(cr, layout);
                 cr.fill()?;
+                cr.restore()?;
             }
         }
         Ok(())
@@ -120,6 +130,118 @@ impl Mark {
     }
 }
 
+const TEXT_PADDING: f64 = 2.;
+const ROTATION_HANDLE_RADIUS: f64 = 6.;
+const ROTATION_HANDLE_OFFSET: f64 = 20.;
+
+#[derive(Clone, Copy, PartialEq)]
+struct TextTransform {
+    frame: Rect,
+    angle: f64,
+}
+
+impl TextTransform {
+    fn center(self) -> Point {
+        Point::new(
+            self.frame.x + self.frame.w / 2.,
+            self.frame.y + self.frame.h / 2.,
+        )
+    }
+
+    fn apply(self, cr: &Context) {
+        let center = self.center();
+        cr.translate(center.x, center.y);
+        cr.rotate(self.angle);
+    }
+
+    fn pointer_angle(self, point: Point) -> f64 {
+        let center = self.center();
+        (point.y - center.y).atan2(point.x - center.x)
+    }
+
+    fn contains(self, point: Point) -> bool {
+        let center = self.center();
+        let dx = point.x - center.x;
+        let dy = point.y - center.y;
+        let (sin, cos) = self.angle.sin_cos();
+        (dx * cos + dy * sin).abs() <= self.frame.w / 2.
+            && (dy * cos - dx * sin).abs() <= self.frame.h / 2.
+    }
+
+    fn rotation_handle(self, bounds: Rect) -> (Point, Point) {
+        let center = self.center();
+        let (sin, cos) = self.angle.sin_cos();
+        // Use the nearest available side when a handle would fall outside the image.
+        let w = self.frame.w / 2.;
+        let h = self.frame.h / 2.;
+        let margin = ROTATION_HANDLE_RADIUS;
+        let inside = Rect {
+            x: bounds.x + margin,
+            y: bounds.y + margin,
+            w: bounds.w - 2. * margin,
+            h: bounds.h - 2. * margin,
+        };
+        for (x, y, nx, ny) in [
+            (0., -h, 0., -1.),
+            (0., h, 0., 1.),
+            (w, 0., 1., 0.),
+            (-w, 0., -1., 0.),
+        ] {
+            let edge = Point::new(center.x + x * cos - y * sin, center.y + x * sin + y * cos);
+            let handle = Point::new(
+                edge.x + ROTATION_HANDLE_OFFSET * (nx * cos - ny * sin),
+                edge.y + ROTATION_HANDLE_OFFSET * (nx * sin + ny * cos),
+            );
+            if inside.contains(handle) {
+                return (edge, handle);
+            }
+        }
+        let fallback = Point::new(
+            center.x + (h + ROTATION_HANDLE_OFFSET) * sin,
+            center.y - (h + ROTATION_HANDLE_OFFSET) * cos,
+        );
+        (center, inside.clamp(fallback))
+    }
+
+    fn translated(self, dx: f64, dy: f64) -> Self {
+        Self {
+            frame: Rect {
+                x: self.frame.x + dx,
+                y: self.frame.y + dy,
+                ..self.frame
+            },
+            ..self
+        }
+    }
+}
+
+enum TextDrag {
+    Place {
+        start: Point,
+        frame: Rect,
+    },
+    Transform {
+        index: usize,
+        start: Point,
+        original: TextTransform,
+        preview: TextTransform,
+        rotate: bool,
+    },
+}
+
+// Store inverse operations so undo and redo can transform a mark without duplicating it.
+enum Edit {
+    Remove(usize),
+    Insert {
+        index: usize,
+        mark: Mark,
+    },
+    TransformText {
+        index: usize,
+        transform: TextTransform,
+    },
+}
+
 pub struct Document {
     image: ImageSurface,
     pub bounds: Rect,
@@ -129,8 +251,12 @@ pub struct Document {
     pub width: f64,
     selection_drag: Option<(Point, Point)>,
     draft: Option<Mark>,
+    text_drag: Option<TextDrag>,
+    text_input: Option<Rect>,
+    selected_text: Option<usize>,
     marks: Vec<Mark>,
-    redo: Vec<Mark>,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
 }
 
 impl Document {
@@ -149,7 +275,11 @@ impl Document {
             width: 7.,
             selection_drag: None,
             draft: None,
+            text_drag: None,
+            text_input: None,
+            selected_text: None,
             marks: Vec::new(),
+            undo: Vec::new(),
             redo: Vec::new(),
         }
     }
@@ -161,6 +291,9 @@ impl Document {
         if self.tool == Tool::Select {
             self.selection_drag = Some((point, point));
             return true;
+        }
+        if self.tool == Tool::Text {
+            return self.begin_text(point);
         }
         if !self.selection.is_some_and(|rect| rect.contains(point)) {
             return false;
@@ -179,6 +312,89 @@ impl Document {
         true
     }
 
+    fn begin_text(&mut self, point: Point) -> bool {
+        if self.text_input.is_some() {
+            return false;
+        }
+        if let Some((index, transform)) = self.rotation_target_at(point) {
+            self.text_drag = Some(TextDrag::Transform {
+                index,
+                start: point,
+                original: transform,
+                preview: transform,
+                rotate: true,
+            });
+            return true;
+        }
+        let existing = self.text_target_at(point);
+        if existing.is_none() && !self.selection.is_some_and(|rect| rect.contains(point)) {
+            return false;
+        }
+        self.selected_text = existing.map(|(index, _)| index);
+        self.text_drag = Some(match existing {
+            Some((index, transform)) => TextDrag::Transform {
+                index,
+                start: point,
+                original: transform,
+                preview: transform,
+                rotate: false,
+            },
+            None => TextDrag::Place {
+                start: point,
+                frame: Rect::from_points(point, point),
+            },
+        });
+        true
+    }
+
+    fn rotation_target_at(&self, point: Point) -> Option<(usize, TextTransform)> {
+        self.active_text().filter(|(_, transform)| {
+            let (_, handle) = transform.rotation_handle(self.bounds);
+            handle.distance(point) <= ROTATION_HANDLE_RADIUS + 3.
+        })
+    }
+
+    fn text_target_at(&self, point: Point) -> Option<(usize, TextTransform)> {
+        self.marks
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, mark)| match &mark.shape {
+                Shape::Text { transform, .. } if transform.contains(point) => {
+                    Some((index, *transform))
+                }
+                _ => None,
+            })
+    }
+
+    pub fn text_pointer(&self, point: Option<Point>) -> TextPointer {
+        if self.tool != Tool::Text || self.text_input.is_some() {
+            return TextPointer::Default;
+        }
+        match self.text_drag {
+            Some(TextDrag::Transform { rotate: true, .. }) => TextPointer::Rotate,
+            Some(TextDrag::Transform { .. }) => TextPointer::Grabbing,
+            None if point.is_some_and(|point| self.rotation_target_at(point).is_some()) => {
+                TextPointer::Rotate
+            }
+            None if point.is_some_and(|point| self.text_target_at(point).is_some()) => {
+                TextPointer::Grab
+            }
+            _ => TextPointer::Default,
+        }
+    }
+
+    fn active_text(&self) -> Option<(usize, TextTransform)> {
+        let index = self.selected_text?;
+        if let Some(TextDrag::Transform { preview, .. }) = &self.text_drag {
+            return Some((index, *preview));
+        }
+        match &self.marks.get(index)?.shape {
+            Shape::Text { transform, .. } => Some((index, *transform)),
+            _ => None,
+        }
+    }
+
     pub fn update(&mut self, point: Point) {
         let point = self.bounds.clamp(point);
         if let Some((_, end)) = &mut self.selection_drag {
@@ -187,9 +403,35 @@ impl Document {
         if let Some(draft) = &mut self.draft {
             draft.move_to(point);
         }
+        if let (Some(drag), Some(selection)) = (&mut self.text_drag, self.selection) {
+            match drag {
+                TextDrag::Place { start, frame } => {
+                    *frame = Rect::from_points(*start, selection.clamp(point));
+                }
+                TextDrag::Transform {
+                    start,
+                    original,
+                    preview,
+                    rotate,
+                    ..
+                } => {
+                    if point == *start {
+                        *preview = *original;
+                    } else if *rotate {
+                        if original.center().distance(point) >= 1. {
+                            let angle = original.angle + original.pointer_angle(point)
+                                - original.pointer_angle(*start);
+                            preview.angle = angle.sin().atan2(angle.cos());
+                        }
+                    } else {
+                        *preview = original.translated(point.x - start.x, point.y - start.y);
+                    }
+                }
+            }
+        }
     }
 
-    pub fn finish(&mut self, point: Point) {
+    pub fn finish(&mut self, point: Point) -> bool {
         self.update(point);
         if let Some((start, end)) = self.selection_drag.take() {
             let rect = Rect::from_points(start, end);
@@ -203,11 +445,32 @@ impl Document {
                 _ => self.commit(mark),
             }
         }
+        match self.text_drag.take() {
+            Some(TextDrag::Transform {
+                index,
+                original,
+                preview,
+                ..
+            }) if preview != original => {
+                self.apply(Edit::TransformText {
+                    index,
+                    transform: preview,
+                });
+            }
+            Some(TextDrag::Place { frame, .. }) if frame.w >= 12. && frame.h >= 12. => {
+                self.text_input = Some(frame.pixels());
+                return true;
+            }
+            _ => {}
+        }
+        false
     }
 
     pub fn cancel_drag(&mut self) {
         self.selection_drag = None;
         self.draft = None;
+        self.text_drag = None;
+        self.cancel_text_input();
     }
 
     pub fn select_all(&mut self) {
@@ -219,7 +482,11 @@ impl Document {
             return;
         }
         self.cancel_drag();
+        if tool != Tool::Text {
+            self.selected_text = None;
+        }
         if tool == Tool::Select {
+            self.selection = None;
             self.clear_marks();
         }
         self.tool = tool;
@@ -233,21 +500,69 @@ impl Document {
     }
 
     fn clear_marks(&mut self) {
+        self.selected_text = None;
         self.marks.clear();
+        self.undo.clear();
         self.redo.clear();
     }
 
-    pub fn add_text(&mut self, point: Point, text: &str) {
+    pub fn cancel_text_input(&mut self) {
+        self.text_input = None;
+    }
+
+    pub fn add_text(&mut self, text: &str) -> Result<()> {
+        let Some(frame) = self.text_input.take() else {
+            return Ok(());
+        };
         let text = text.trim();
-        if self.tool == Tool::Text
-            && self.selection.is_some_and(|rect| rect.contains(point))
-            && !text.is_empty()
-        {
-            self.commit(Mark {
-                shape: Shape::Text(point, text.to_owned()),
-                ink: self.ink(),
-            });
+        if text.is_empty() {
+            return Ok(());
         }
+        let cr = Context::new(&self.image)?;
+        let layout = pangocairo::functions::create_layout(&cr);
+        layout.set_text(text);
+        layout.set_wrap(pango::WrapMode::WordChar);
+        let width = frame.w - 2. * TEXT_PADDING;
+        let height = frame.h - 2. * TEXT_PADDING;
+        let scale = f64::from(pango::SCALE);
+        layout.set_width((width * scale) as i32);
+        let mut font = pango::FontDescription::from_string("Sans Bold");
+        let mut min_size = 1;
+        let mut max_size = ((self.width * 4.5).clamp(15., 144.) * 4.) as i32;
+        while min_size < max_size {
+            let size = (min_size + max_size + 1) / 2;
+            font.set_absolute_size(f64::from(size) * scale / 4.);
+            layout.set_font_description(Some(&font));
+            let (w, h) = layout.pixel_size();
+            if f64::from(w) <= width && f64::from(h) <= height {
+                min_size = size;
+            } else {
+                max_size = size - 1;
+            }
+        }
+        font.set_absolute_size(f64::from(min_size) * scale / 4.);
+        layout.set_font_description(Some(&font));
+        self.commit(Mark {
+            shape: Shape::Text {
+                transform: TextTransform { frame, angle: 0. },
+                layout,
+            },
+            ink: self.ink(),
+        });
+        self.selected_text = Some(self.marks.len() - 1);
+        Ok(())
+    }
+
+    pub fn delete_selected_text(&mut self) -> bool {
+        if self.tool != Tool::Text || self.text_input.is_some() {
+            return false;
+        }
+        let Some(index) = self.selected_text else {
+            return false;
+        };
+        self.text_drag = None;
+        self.apply(Edit::Remove(index));
+        true
     }
 
     fn ink(&self) -> Ink {
@@ -258,24 +573,71 @@ impl Document {
     }
 
     fn commit(&mut self, mark: Mark) {
-        self.marks.push(mark);
+        self.apply(Edit::Insert {
+            index: self.marks.len(),
+            mark,
+        });
+    }
+
+    fn apply(&mut self, edit: Edit) {
         self.redo.clear();
+        let inverse = self.apply_edit(edit);
+        self.undo.push(inverse);
+    }
+
+    fn apply_edit(&mut self, edit: Edit) -> Edit {
+        match edit {
+            Edit::Remove(index) => {
+                let mark = self.marks.remove(index);
+                self.selected_text = match self.selected_text {
+                    Some(selected) if selected == index => None,
+                    Some(selected) if selected > index => Some(selected - 1),
+                    selection => selection,
+                };
+                Edit::Insert { index, mark }
+            }
+            Edit::Insert { index, mark } => {
+                self.marks.insert(index, mark);
+                if let Some(selected) = &mut self.selected_text
+                    && *selected >= index
+                {
+                    *selected += 1;
+                }
+                Edit::Remove(index)
+            }
+            Edit::TransformText { index, transform } => {
+                let Shape::Text {
+                    transform: current, ..
+                } = &mut self.marks[index].shape
+                else {
+                    unreachable!("transform edit must refer to a text mark");
+                };
+                Edit::TransformText {
+                    index,
+                    transform: std::mem::replace(current, transform),
+                }
+            }
+        }
     }
 
     pub fn undo(&mut self) {
-        if let Some(mark) = self.marks.pop() {
-            self.redo.push(mark);
+        self.cancel_drag();
+        if let Some(edit) = self.undo.pop() {
+            let inverse = self.apply_edit(edit);
+            self.redo.push(inverse);
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(mark) = self.redo.pop() {
-            self.marks.push(mark);
+        self.cancel_drag();
+        if let Some(edit) = self.redo.pop() {
+            let inverse = self.apply_edit(edit);
+            self.undo.push(inverse);
         }
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.marks.is_empty()
+        !self.undo.is_empty()
     }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
@@ -311,20 +673,74 @@ impl Document {
         cr.fill()?;
         cr.set_fill_rule(FillRule::Winding);
         if let Some(rect) = selection {
-            cr.save()?;
-            cr.rectangle(rect.x, rect.y, rect.w, rect.h);
-            cr.clip();
-            for mark in self.marks.iter().chain(&self.draft) {
-                mark.draw(cr)?;
+            let active = (self.tool == Tool::Text)
+                .then(|| self.active_text())
+                .flatten();
+            let scale = image.w / widget.w;
+            for (index, mark) in self.marks.iter().chain(&self.draft).enumerate() {
+                let transform = active
+                    .filter(|(target, _)| *target == index)
+                    .map(|(_, transform)| transform);
+                if self.tool == Tool::Text && matches!(&mark.shape, Shape::Text { .. }) {
+                    mark.draw(cr, transform)?;
+                } else {
+                    cr.save()?;
+                    cr.rectangle(rect.x, rect.y, rect.w, rect.h);
+                    cr.clip();
+                    mark.draw(cr, None)?;
+                    cr.restore()?;
+                }
             }
-            cr.restore()?;
+            let placing = match self.text_drag {
+                Some(TextDrag::Place { frame, .. }) => Some(frame),
+                _ => self.text_input,
+            };
+            if let Some(frame) = placing {
+                cr.save()?;
+                cr.set_source_rgb(0.42, 0.86, 1.);
+                cr.set_line_width(1.5 * scale);
+                cr.set_dash(&[4. * scale, 3. * scale], 0.);
+                cr.rectangle(frame.x, frame.y, frame.w, frame.h);
+                cr.stroke()?;
+                cr.restore()?;
+            }
             if rect != self.bounds || self.selection_drag.is_some() {
                 cr.set_source_rgb(0.42, 0.86, 1.);
-                cr.set_line_width(1.5 * image.w / widget.w);
+                cr.set_line_width(1.5 * scale);
                 cr.rectangle(rect.x, rect.y, rect.w, rect.h);
                 cr.stroke()?;
             }
+            if let Some((_, transform)) = active {
+                self.draw_text_controls(cr, transform, scale)?;
+            }
         }
+        Ok(())
+    }
+
+    fn draw_text_controls(&self, cr: &Context, transform: TextTransform, scale: f64) -> Result<()> {
+        cr.set_source_rgb(0.42, 0.86, 1.);
+        cr.set_line_width(1.5 * scale);
+        cr.save()?;
+        transform.apply(cr);
+        let frame = transform.frame;
+        cr.rectangle(-frame.w / 2., -frame.h / 2., frame.w, frame.h);
+        cr.stroke()?;
+        cr.restore()?;
+
+        let (edge, handle) = transform.rotation_handle(self.bounds);
+        cr.move_to(edge.x, edge.y);
+        cr.line_to(handle.x, handle.y);
+        cr.stroke()?;
+        cr.arc(
+            handle.x,
+            handle.y,
+            ROTATION_HANDLE_RADIUS,
+            0.,
+            std::f64::consts::TAU,
+        );
+        cr.fill_preserve()?;
+        cr.set_source_rgb(0.08, 0.11, 0.16);
+        cr.stroke()?;
         Ok(())
     }
 
@@ -335,7 +751,7 @@ impl Document {
         cr.translate(-rect.x, -rect.y);
         self.paint_image(&cr)?;
         for mark in &self.marks {
-            mark.draw(&cr)?;
+            mark.draw(&cr, None)?;
         }
         let mut bytes = Vec::new();
         surface.write_to_png(&mut bytes)?;
@@ -401,7 +817,13 @@ mod tests {
         assert!(doc.can_undo() && doc.can_redo());
 
         doc.select_tool(Tool::Select);
-        assert_eq!(doc.png().unwrap(), original);
+        assert!(doc.selection.is_none());
+        assert!(doc.png().is_err());
+        assert!(!doc.can_undo() && !doc.can_redo());
+        let click = Point::new(30., 30.);
+        assert!(doc.begin(click));
+        doc.finish(click);
+        assert!(doc.selection.is_none());
         let start = Point::new(20., 15.);
         let end = Point::new(100., 65.);
         assert!(doc.begin(start));
@@ -424,7 +846,9 @@ mod tests {
         assert!(doc.begin(Point::new(30., 30.)));
         doc.finish(Point::new(75., 45.));
         doc.select_tool(Tool::Text);
-        doc.add_text(Point::new(40., 20.), "Заметка");
+        assert!(doc.begin(Point::new(40., 20.)));
+        assert!(doc.finish(Point::new(80., 49.)));
+        doc.add_text("Заметка").unwrap();
         doc.undo();
         assert!(doc.can_undo() && doc.can_redo());
 
@@ -433,5 +857,199 @@ mod tests {
         let clean = Document::new(image, true);
         assert_eq!(doc.png().unwrap(), clean.png().unwrap());
         assert!(!doc.can_undo() && !doc.can_redo());
+    }
+
+    #[test]
+    fn text_fits_its_frame_and_remains_movable_through_undo_and_redo() {
+        let image = ImageSurface::create(Format::Rgb24, 240, 160).unwrap();
+        let mut doc = Document::new(image, true);
+        let unmarked = doc.png().unwrap();
+        doc.select_tool(Tool::Text);
+
+        let bottom_right = Point::new(115., 85.);
+        assert!(doc.begin(bottom_right));
+        assert!(!doc.finish(bottom_right));
+        assert!(doc.begin(bottom_right));
+        assert!(doc.finish(Point::new(35., 30.)));
+        doc.add_text("Текст внутри выбранной рамки").unwrap();
+        let original = doc.png().unwrap();
+        assert_ne!(original, unmarked);
+
+        let Shape::Text { transform, layout } = &doc.marks[0].shape else {
+            panic!("expected text mark");
+        };
+        assert_eq!(
+            transform.frame,
+            Rect::from_points(Point::new(35., 30.), bottom_right)
+        );
+        assert!(layout.line_count() > 1);
+        assert!(f64::from(layout.pixel_size().1) <= transform.frame.h - 2. * TEXT_PADDING);
+
+        let grab = Point::new(48., 46.);
+        let destination = Point::new(222., 125.);
+        assert!(doc.begin(grab));
+        doc.update(destination);
+        doc.cancel_drag();
+        assert_eq!(doc.png().unwrap(), original);
+
+        assert!(doc.begin(grab));
+        assert!(!doc.finish(destination));
+        let Shape::Text { transform, .. } = &doc.marks[0].shape else {
+            panic!("expected text mark");
+        };
+        assert_eq!(transform.frame.x, 209.);
+        assert_eq!(transform.frame.y, 109.);
+        let moved = doc.png().unwrap();
+        assert_ne!(moved, original);
+
+        doc.undo();
+        assert_eq!(doc.png().unwrap(), original);
+        doc.undo();
+        assert_eq!(doc.png().unwrap(), unmarked);
+        doc.redo();
+        assert_eq!(doc.png().unwrap(), original);
+        doc.redo();
+        assert_eq!(doc.png().unwrap(), moved);
+    }
+
+    #[test]
+    fn deleting_selected_text_preserves_later_marks_and_their_history() {
+        let image = ImageSurface::create(Format::Rgb24, 240, 160).unwrap();
+        let mut doc = Document::new(image, true);
+        doc.select_tool(Tool::Text);
+
+        let first = Point::new(25., 35.);
+        assert!(doc.begin(first));
+        assert!(doc.finish(Point::new(145., 95.)));
+        assert!(!doc.delete_selected_text());
+        doc.add_text("First").unwrap();
+        let original = doc.png().unwrap();
+        let moved_to = Point::new(45., 45.);
+        assert!(doc.begin(first));
+        assert!(!doc.finish(moved_to));
+        let moved = doc.png().unwrap();
+        assert_ne!(original, moved);
+
+        let second = Point::new(220., 125.);
+        assert!(doc.begin(second));
+        assert!(doc.finish(Point::new(120., 60.)));
+        doc.add_text("Second").unwrap();
+        let both = doc.png().unwrap();
+
+        assert!(doc.begin(moved_to));
+        assert!(!doc.finish(moved_to));
+        assert!(doc.delete_selected_text());
+        assert!(!doc.delete_selected_text());
+        assert_eq!(doc.marks.len(), 1);
+        assert_eq!(doc.text_pointer(Some(moved_to)), TextPointer::Default);
+        let remaining = doc.png().unwrap();
+        assert_ne!(remaining, both);
+
+        let second_grab = Point::new(185., 85.);
+        assert!(doc.begin(second_grab));
+        assert!(!doc.finish(second_grab));
+        assert_eq!(doc.selected_text, Some(0));
+        doc.undo();
+        assert_eq!(doc.png().unwrap(), both);
+        assert_eq!(doc.selected_text, Some(1));
+        doc.redo();
+        assert_eq!(doc.png().unwrap(), remaining);
+        assert_eq!(doc.selected_text, Some(0));
+        doc.undo();
+        doc.undo();
+        assert_eq!(doc.png().unwrap(), moved);
+        doc.undo();
+        assert_eq!(doc.png().unwrap(), original);
+    }
+
+    #[test]
+    fn text_rotates_around_its_center_and_exports_without_controls_or_outline() {
+        let image = ImageSurface::create(Format::Rgb24, 240, 180).unwrap();
+        let cr = Context::new(&image).unwrap();
+        cr.set_source_rgb(1., 1., 1.);
+        cr.paint().unwrap();
+        let mut doc = Document::new(image, false);
+        assert!(doc.begin(Point::new(10., 50.)));
+        doc.finish(Point::new(225., 165.));
+        doc.select_tool(Tool::Text);
+        assert!(doc.begin(Point::new(70., 54.)));
+        assert!(doc.finish(Point::new(170., 100.)));
+        doc.add_text("MaxShot").unwrap();
+        let original = doc.png().unwrap();
+
+        let (_, before) = doc.active_text().unwrap();
+        let (_, handle) = before.rotation_handle(doc.bounds);
+        assert!(!doc.selection.unwrap().contains(handle));
+        let center = before.center();
+        assert!(doc.begin(handle));
+        assert!(!doc.finish(Point::new(center.x + 43., center.y)));
+        let (_, after) = doc.active_text().unwrap();
+        assert_eq!(after.center(), center);
+        assert!((after.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-10);
+        assert!(after.contains(Point::new(center.x, center.y + 35.)));
+        assert!(!after.contains(Point::new(center.x + 35., center.y)));
+
+        let rotated = doc.png().unwrap();
+        assert_ne!(rotated, original);
+        let mut surface = ImageSurface::create_from_png(&mut Cursor::new(&rotated)).unwrap();
+        for pixel in surface.data().unwrap().chunks_exact(4) {
+            // Both the white background and red glyphs have a full red channel.
+            let rgb = u32::from_ne_bytes(pixel.try_into().unwrap());
+            assert_eq!(rgb & 0x00ff_0000, 0x00ff_0000);
+        }
+
+        doc.undo();
+        assert_eq!(doc.png().unwrap(), original);
+        doc.redo();
+        assert_eq!(doc.png().unwrap(), rotated);
+    }
+
+    #[test]
+    fn text_frame_can_cross_the_capture_edge_and_be_grabbed_outside_it() {
+        let image = ImageSurface::create(Format::Rgb24, 360, 240).unwrap();
+        let mut doc = Document::new(image, false);
+        let start = Point::new(30., 40.);
+        let end = Point::new(210., 160.);
+        assert!(doc.begin(start));
+        doc.finish(end);
+        let clean = doc.png().unwrap();
+        doc.select_tool(Tool::Text);
+        assert!(doc.begin(start));
+        assert!(doc.finish(end));
+        doc.add_text("Large text frame").unwrap();
+        let original = doc.png().unwrap();
+
+        let (_, transform) = doc.active_text().unwrap();
+        let (_, handle) = transform.rotation_handle(doc.bounds);
+        assert_eq!(doc.text_pointer(Some(handle)), TextPointer::Rotate);
+        assert_eq!(
+            doc.text_pointer(Some(transform.center())),
+            TextPointer::Grab
+        );
+        assert_eq!(
+            doc.text_pointer(Some(Point::new(1., 1.))),
+            TextPointer::Default
+        );
+
+        let inside = Point::new(80., 75.);
+        let outside = Point::new(300., 95.);
+        assert!(doc.begin(inside));
+        assert_eq!(doc.text_pointer(Some(handle)), TextPointer::Grabbing);
+        assert!(!doc.finish(outside));
+        let (_, moved) = doc.active_text().unwrap();
+        assert_eq!(moved.frame.x, 250.);
+        assert_eq!(moved.frame.y, 60.);
+        assert_eq!(doc.png().unwrap(), clean);
+
+        let (_, handle) = moved.rotation_handle(doc.bounds);
+        assert_eq!(doc.text_pointer(Some(handle)), TextPointer::Rotate);
+        assert_eq!(doc.text_pointer(Some(outside)), TextPointer::Grab);
+        assert!(doc.begin(handle));
+        assert_eq!(doc.text_pointer(None), TextPointer::Rotate);
+        doc.cancel_drag();
+
+        assert!(doc.begin(outside));
+        assert!(!doc.finish(inside));
+        assert_eq!(doc.png().unwrap(), original);
     }
 }

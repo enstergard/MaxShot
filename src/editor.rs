@@ -4,12 +4,12 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use gtk::{gdk, gio, glib, prelude::*};
 
 use crate::{
     capture::Layout,
-    document::{COLORS, Document, Tool},
+    document::{COLORS, Document, TextPointer, Tool},
     geometry::{Point, Rect, View},
 };
 
@@ -17,6 +17,9 @@ struct Editor {
     doc: RefCell<Document>,
     views: RefCell<Vec<EditorView>>,
     cursors: HashMap<Tool, gdk::Cursor>,
+    rotation_cursor: gdk::Cursor,
+    grab_cursor: gdk::Cursor,
+    grabbing_cursor: gdk::Cursor,
     loop_: glib::MainLoop,
     clipboard_owner: Cell<bool>,
     saving: Cell<bool>,
@@ -25,7 +28,10 @@ struct Editor {
 struct EditorView {
     window: gtk::Window,
     canvas: gtk::DrawingArea,
+    screen: Option<Screen>,
+    pointer: Rc<Cell<Option<Point>>>,
     hint: gtk::Label,
+    bar: gtk::Box,
     tools: Vec<(Tool, gtk::Button)>,
     colors: Vec<gtk::Button>,
     width: gtk::SpinButton,
@@ -67,7 +73,6 @@ const CSS: &str = "
 .maxshot-bar .current { background: #274c5b; border-color: #69d6e8; }
 .maxshot-bar .tool { font-size: 19px; font-weight: bold; }
 .maxshot-bar .swatch { min-width: 18px; min-height: 24px; padding: 2px 3px; }
-.maxshot-bar .swatch label { font-size: 17px; }
 .maxshot-bar separator { background: #3b465b; margin: 4px; }
 .maxshot-bar .accent { min-width: 32px; background: #92e4ec; color: #101a26; }
 .maxshot-bar .accent:hover { background: #bdedf2; }
@@ -82,14 +87,21 @@ pub fn run(doc: Document, layout: Option<Layout>, display: &gdk::Display) -> Res
         &css,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
-    let cursors = TOOLS
+    let cursors: HashMap<Tool, gdk::Cursor> = TOOLS
         .into_iter()
         .map(|(tool, _, _)| Ok((tool, tool_cursor(tool)?)))
         .collect::<Result<_>>()?;
+    let grab_cursor = gdk::Cursor::from_name("grab", cursors.get(&Tool::Text))
+        .context("Не удалось создать курсор открытой руки")?;
+    let grabbing_cursor = gdk::Cursor::from_name("grabbing", Some(&grab_cursor))
+        .context("Не удалось создать курсор перетаскивания")?;
     let editor = Rc::new(Editor {
         doc: RefCell::new(doc),
         views: RefCell::new(Vec::new()),
         cursors,
+        rotation_cursor: rotation_cursor()?,
+        grab_cursor,
+        grabbing_cursor,
         loop_: glib::MainLoop::new(None, false),
         clipboard_owner: Cell::new(false),
         saving: Cell::new(false),
@@ -127,7 +139,7 @@ pub fn run(doc: Document, layout: Option<Layout>, display: &gdk::Display) -> Res
         view.canvas.grab_focus();
     }
     editor.loop_.run();
-    for view in editor.views.borrow_mut().drain(..) {
+    for view in editor.views.take() {
         view.text.unparent();
         view.window.destroy();
     }
@@ -193,14 +205,30 @@ impl Editor {
         let names = ["Красный", "Жёлтый", "Зелёный", "Синий", "Белый", "Чёрный"];
         for (id, (r, g, b)) in COLORS.into_iter().enumerate() {
             let item = button(&bar, "", names[id]);
-            let label = gtk::Label::new(None);
-            label.set_markup(&format!(
-                "<span foreground=\"#{:02x}{:02x}{:02x}\">●</span>",
-                (r * 255.) as u8,
-                (g * 255.) as u8,
-                (b * 255.) as u8
-            ));
-            item.set_child(Some(&label));
+            let dot = gtk::DrawingArea::builder()
+                .content_width(18)
+                .content_height(18)
+                .can_target(false)
+                .build();
+            dot.set_draw_func(move |_, cr, width, height| {
+                let center_x = f64::from(width) / 2.;
+                let center_y = f64::from(height) / 2.;
+                let outlined = r.max(g).max(b) < 0.3;
+                if outlined {
+                    cr.set_source_rgb(0.71, 0.76, 0.83);
+                    cr.arc(center_x, center_y, 7., 0., std::f64::consts::TAU);
+                    if let Err(error) = cr.fill() {
+                        eprintln!("MaxShot: {error}");
+                    }
+                }
+                cr.set_source_rgb(r, g, b);
+                let radius = if outlined { 5.75 } else { 7. };
+                cr.arc(center_x, center_y, radius, 0., std::f64::consts::TAU);
+                if let Err(error) = cr.fill() {
+                    eprintln!("MaxShot: {error}");
+                }
+            });
+            item.set_child(Some(&dot));
             item.add_css_class("swatch");
             self.action(&item, move |editor, _| {
                 editor.doc.borrow_mut().color = id;
@@ -240,7 +268,7 @@ impl Editor {
         self.action(&close, |editor, _| editor.loop_.quit());
 
         let input = gtk::Entry::builder()
-            .placeholder_text("Пометка")
+            .placeholder_text("Текст пометки · Enter")
             .max_length(240)
             .width_chars(24)
             .build();
@@ -249,19 +277,28 @@ impl Editor {
             .has_arrow(true)
             .build();
         text.set_parent(&canvas);
-        let pending_text = Rc::new(Cell::new(None));
         text.connect_closed({
-            let pending = pending_text.clone();
-            move |_| pending.set(None)
+            let weak = Rc::downgrade(self);
+            let canvas = canvas.downgrade();
+            move |_| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.doc.borrow_mut().cancel_text_input();
+                    editor.redraw();
+                }
+                if let Some(canvas) = canvas.upgrade() {
+                    canvas.grab_focus();
+                }
+            }
         });
         input.connect_activate({
             let weak = Rc::downgrade(self);
             let text = text.downgrade();
-            let pending = pending_text.clone();
+            let window = window.downgrade();
             move |entry| {
                 if let Some(editor) = weak.upgrade() {
-                    if let Some(point) = pending.take() {
-                        editor.doc.borrow_mut().add_text(point, &entry.text());
+                    let result = editor.doc.borrow_mut().add_text(&entry.text());
+                    if let (Err(error), Some(window)) = (result, window.upgrade()) {
+                        show_error(&window, "Не удалось добавить текст", &error);
                     }
                     editor.refresh();
                 }
@@ -281,7 +318,33 @@ impl Editor {
                 }
             }
         });
-        self.attach_drag(&canvas, screen, &text, &input, pending_text);
+        self.attach_drag(&canvas, screen, &text, &input);
+        let pointer = Rc::new(Cell::new(None));
+        let motion = gtk::EventControllerMotion::new();
+        let update_cursor = {
+            let weak = Rc::downgrade(self);
+            let pointer = pointer.clone();
+            move |motion: &gtk::EventControllerMotion, x, y| {
+                let position = Point::new(x, y);
+                pointer.set(Some(position));
+                if let (Some(editor), Some(canvas)) = (weak.upgrade(), motion.widget()) {
+                    editor.update_canvas_cursor(&canvas, screen, Some(position));
+                }
+            }
+        };
+        motion.connect_enter(update_cursor.clone());
+        motion.connect_motion(update_cursor);
+        motion.connect_leave({
+            let pointer = pointer.clone();
+            let weak = Rc::downgrade(self);
+            move |motion| {
+                pointer.set(None);
+                if let (Some(editor), Some(canvas)) = (weak.upgrade(), motion.widget()) {
+                    editor.update_canvas_cursor(&canvas, screen, None);
+                }
+            }
+        });
+        canvas.add_controller(motion);
         self.attach_keys(&window);
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         let weak = Rc::downgrade(self);
@@ -304,7 +367,10 @@ impl Editor {
         EditorView {
             window,
             canvas,
+            screen,
+            pointer,
             hint,
+            bar,
             tools,
             colors,
             width,
@@ -337,12 +403,11 @@ impl Editor {
         screen: Option<Screen>,
         text: &gtk::Popover,
         input: &gtk::Entry,
-        pending: Rc<Cell<Option<Point>>>,
     ) {
         let drag = gtk::GestureDrag::builder()
             .button(gdk::BUTTON_PRIMARY)
             .build();
-        let start = Rc::new(Cell::new(None::<(View, f64, f64, bool)>));
+        let start = Rc::new(Cell::new(None::<(View, f64, f64)>));
         drag.connect_drag_begin({
             let weak = Rc::downgrade(self);
             let start = start.clone();
@@ -354,11 +419,13 @@ impl Editor {
                 let mut doc = editor.doc.borrow_mut();
                 let view = make_view(doc.bounds, screen, canvas.width(), canvas.height());
                 let point = view.point(x, y);
-                let is_text = doc.tool == Tool::Text
-                    && doc.selection.is_some_and(|rect| rect.contains(point));
-                if is_text || doc.begin(point) {
-                    start.set(Some((view, x, y, is_text)));
+                let accepted = doc.begin(point);
+                drop(doc);
+                if accepted {
+                    start.set(Some((view, x, y)));
                     gesture.set_state(gtk::EventSequenceState::Claimed);
+                    editor.update_canvas_cursor(&canvas, screen, Some(Point::new(x, y)));
+                    editor.redraw();
                 }
             }
         });
@@ -366,7 +433,7 @@ impl Editor {
             let weak = Rc::downgrade(self);
             let start = start.clone();
             move |_, dx, dy| {
-                if let (Some(editor), Some((view, x, y, false))) = (weak.upgrade(), start.get()) {
+                if let (Some(editor), Some((view, x, y))) = (weak.upgrade(), start.get()) {
                     editor.doc.borrow_mut().update(view.point(x + dx, y + dy));
                     editor.redraw();
                 }
@@ -378,22 +445,21 @@ impl Editor {
             let text = text.downgrade();
             let input = input.downgrade();
             move |_, dx, dy| {
-                let (Some(editor), Some((view, x, y, is_text))) = (weak.upgrade(), start.take())
-                else {
+                let (Some(editor), Some((view, x, y))) = (weak.upgrade(), start.take()) else {
                     return;
                 };
-                if is_text {
+                let ask_for_text = editor.doc.borrow_mut().finish(view.point(x + dx, y + dy));
+                if ask_for_text {
                     if let (Some(text), Some(input)) = (text.upgrade(), input.upgrade()) {
-                        pending.set(Some(view.point(x, y)));
                         input.set_text("");
                         text.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
                         text.popup();
                         input.grab_focus();
+                    } else {
+                        editor.doc.borrow_mut().cancel_text_input();
                     }
-                } else {
-                    editor.doc.borrow_mut().finish(view.point(x + dx, y + dy));
-                    editor.refresh();
                 }
+                editor.refresh();
             }
         });
         let weak = Rc::downgrade(self);
@@ -449,6 +515,13 @@ impl Editor {
                 (true, Some('z' | 'я'), _) => editor.history(shift),
                 (true, Some('y' | 'н'), _) => editor.history(true),
                 (true, Some('a' | 'ф'), _) => editor.select_all(),
+                (false, _, gdk::Key::BackSpace | gdk::Key::Delete) => {
+                    let deleted = editor.doc.borrow_mut().delete_selected_text();
+                    if !deleted {
+                        return glib::Propagation::Proceed;
+                    }
+                    editor.refresh();
+                }
                 (false, Some('s' | 'ы'), _) => editor.select_tool(Tool::Select),
                 (false, Some('a' | 'ф'), _) => editor.select_tool(Tool::Arrow),
                 (false, Some('p' | 'з'), _) => editor.select_tool(Tool::Pen),
@@ -501,6 +574,27 @@ impl Editor {
         }
     }
 
+    fn update_canvas_cursor(
+        &self,
+        canvas: &impl IsA<gtk::Widget>,
+        screen: Option<Screen>,
+        pointer: Option<Point>,
+    ) {
+        let doc = self.doc.borrow();
+        let position = pointer.map(|point| {
+            make_view(doc.bounds, screen, canvas.width(), canvas.height()).point(point.x, point.y)
+        });
+        let cursor = match doc.text_pointer(position) {
+            TextPointer::Rotate => Some(&self.rotation_cursor),
+            TextPointer::Grab => Some(&self.grab_cursor),
+            TextPointer::Grabbing => Some(&self.grabbing_cursor),
+            TextPointer::Default => self.cursors.get(&doc.tool),
+        };
+        if canvas.cursor().as_ref() != cursor {
+            canvas.set_cursor(cursor);
+        }
+    }
+
     fn refresh(&self) {
         let (tool, selected, color, width, can_undo, can_redo) = {
             let doc = self.doc.borrow();
@@ -513,18 +607,23 @@ impl Editor {
                 doc.can_redo(),
             )
         };
+        let show_tools = selected.is_some();
         for view in self.views.borrow().iter() {
-            view.canvas.set_cursor(self.cursors.get(&tool));
+            self.update_canvas_cursor(&view.canvas, view.screen, view.pointer.get());
             view.canvas.queue_draw();
-            let hint = match (selected, tool) {
-                (None, _) => "Выделите область мышью · Ctrl+A — выделить всё".to_owned(),
-                (Some(rect), Tool::Text) => format!(
-                    "{} × {} px · Щёлкните в области, чтобы добавить текст",
-                    rect.w, rect.h
-                ),
-                (Some(rect), _) => format!("{} × {} px", rect.w, rect.h),
-            };
-            view.hint.set_label(&hint);
+            view.bar.set_visible(show_tools);
+            view.hint.set_visible(show_tools);
+            if let Some(rect) = selected {
+                let hint = if tool == Tool::Text {
+                    format!(
+                        "{} × {} px · Нарисуйте рамку, перетащите текст или потяните за круг поворота",
+                        rect.w, rect.h
+                    )
+                } else {
+                    format!("{} × {} px", rect.w, rect.h)
+                };
+                view.hint.set_label(&hint);
+            }
             for (id, button) in &view.tools {
                 current(button, *id == tool);
                 button.set_sensitive(*id == Tool::Select || selected.is_some());
@@ -628,10 +727,10 @@ fn tool_cursor(tool: Tool) -> Result<gdk::Cursor> {
     let (paths, hotspot, solid): (&[&[(f64, f64)]], _, _) = match tool {
         Tool::Select => (
             &[
-                &[(9.5, 3.5), (9.5, 6.5)],
-                &[(9.5, 12.5), (9.5, 15.5)],
-                &[(3.5, 9.5), (6.5, 9.5)],
-                &[(12.5, 9.5), (15.5, 9.5)],
+                &[(9.5, 2.5), (9.5, 6.5)],
+                &[(9.5, 12.5), (9.5, 16.5)],
+                &[(2.5, 9.5), (6.5, 9.5)],
+                &[(12.5, 9.5), (16.5, 9.5)],
             ],
             (9, 9),
             false,
@@ -700,7 +799,11 @@ fn tool_cursor(tool: Tool) -> Result<gdk::Cursor> {
         }
     }
     cr.set_source_rgb(0.08, 0.11, 0.16);
-    cr.set_line_width(if solid { 2.2 } else { 2.7 });
+    cr.set_line_width(match tool {
+        Tool::Select => 3.6,
+        _ if solid => 2.2,
+        _ => 2.7,
+    });
     cr.stroke_preserve()?;
     if tool == Tool::Marker {
         cr.set_source_rgb(0.99, 0.84, 0.51);
@@ -710,7 +813,7 @@ fn tool_cursor(tool: Tool) -> Result<gdk::Cursor> {
     if solid {
         cr.fill()?;
     } else {
-        cr.set_line_width(1.15);
+        cr.set_line_width(if tool == Tool::Select { 1.8 } else { 1.15 });
         cr.stroke()?;
     }
     let seam = match tool {
@@ -726,12 +829,34 @@ fn tool_cursor(tool: Tool) -> Result<gdk::Cursor> {
         cr.stroke()?;
     }
 
+    cursor_from_surface(&surface, hotspot)
+}
+
+fn rotation_cursor() -> Result<gdk::Cursor> {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 19, 19)?;
+    let cr = cairo::Context::new(&surface)?;
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.arc(9.5, 9.5, 5.8, -FRAC_PI_2, PI);
+    cr.move_to(1.7, 12.5);
+    cr.line_to(3.7, 9.5);
+    cr.line_to(6.6, 12.1);
+    cr.set_source_rgb(0.08, 0.11, 0.16);
+    cr.set_line_width(3.4);
+    cr.stroke_preserve()?;
+    cr.set_source_rgb(0.96, 0.98, 1.);
+    cr.set_line_width(1.55);
+    cr.stroke()?;
+    cursor_from_surface(&surface, (9, 9))
+}
+
+fn cursor_from_surface(surface: &cairo::ImageSurface, (x, y): (i32, i32)) -> Result<gdk::Cursor> {
     let mut png = Vec::new();
     surface.write_to_png(&mut png)?;
     let texture = gdk::Texture::from_bytes(&glib::Bytes::from_owned(png))?;
-    Ok(gdk::Cursor::from_texture(
-        &texture, hotspot.0, hotspot.1, None,
-    ))
+    Ok(gdk::Cursor::from_texture(&texture, x, y, None))
 }
 
 fn make_view(image: Rect, screen: Option<Screen>, width: i32, height: i32) -> View {
