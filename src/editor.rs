@@ -9,7 +9,7 @@ use gtk::{gdk, gio, glib, prelude::*};
 
 use crate::{
     capture::Layout,
-    document::{COLORS, Document, TextPointer, Tool},
+    document::{COLORS, CanvasPointer, Document, Tool},
     geometry::{Point, Rect, View},
 };
 
@@ -72,6 +72,7 @@ const CSS: &str = "
 .maxshot-bar button:disabled { color: #748198; }
 .maxshot-bar .current { background: #274c5b; border-color: #69d6e8; }
 .maxshot-bar .tool { font-size: 19px; font-weight: bold; }
+.maxshot-bar .pen label { transform: scaleX(-1); }
 .maxshot-bar .swatch { min-width: 18px; min-height: 24px; padding: 2px 3px; }
 .maxshot-bar separator { background: #3b465b; margin: 4px; }
 .maxshot-bar .accent { min-width: 32px; background: #92e4ec; color: #101a26; }
@@ -187,6 +188,9 @@ impl Editor {
         for (tool, icon, name) in TOOLS {
             let button = button(&bar, icon, name);
             button.add_css_class("tool");
+            if tool == Tool::Pen {
+                button.add_css_class("pen");
+            }
             self.action(&button, move |editor, _| editor.select_tool(tool));
             tools.push((tool, button));
         }
@@ -319,6 +323,8 @@ impl Editor {
             }
         });
         self.attach_drag(&canvas, screen, &text, &input);
+        self.attach_right_click_cancel(&window);
+        self.attach_right_click_cancel(&text);
         let pointer = Rc::new(Cell::new(None));
         let motion = gtk::EventControllerMotion::new();
         let update_cursor = {
@@ -382,6 +388,26 @@ impl Editor {
         }
     }
 
+    fn attach_right_click_cancel(self: &Rc<Self>, widget: &impl IsA<gtk::Widget>) {
+        let cancel = gtk::EventControllerLegacy::builder()
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let weak = Rc::downgrade(self);
+        cancel.connect_event(move |_, event| {
+            if event.event_type() == gdk::EventType::ButtonPress
+                && event
+                    .downcast_ref::<gdk::ButtonEvent>()
+                    .is_some_and(|button| button.button() == gdk::BUTTON_SECONDARY)
+                && let Some(editor) = weak.upgrade()
+            {
+                editor.loop_.quit();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        widget.add_controller(cancel);
+    }
+
     fn action(
         self: &Rc<Self>,
         button: &gtk::Button,
@@ -419,13 +445,19 @@ impl Editor {
                 let mut doc = editor.doc.borrow_mut();
                 let view = make_view(doc.bounds, screen, canvas.width(), canvas.height());
                 let point = view.point(x, y);
+                let had_selection = doc.selection.is_some();
                 let accepted = doc.begin(point);
+                let reset_selection = had_selection && doc.selection.is_none();
                 drop(doc);
                 if accepted {
                     start.set(Some((view, x, y)));
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     editor.update_canvas_cursor(&canvas, screen, Some(Point::new(x, y)));
-                    editor.redraw();
+                    if reset_selection {
+                        editor.refresh();
+                    } else {
+                        editor.redraw();
+                    }
                 }
             }
         });
@@ -584,11 +616,11 @@ impl Editor {
         let position = pointer.map(|point| {
             make_view(doc.bounds, screen, canvas.width(), canvas.height()).point(point.x, point.y)
         });
-        let cursor = match doc.text_pointer(position) {
-            TextPointer::Rotate => Some(&self.rotation_cursor),
-            TextPointer::Grab => Some(&self.grab_cursor),
-            TextPointer::Grabbing => Some(&self.grabbing_cursor),
-            TextPointer::Default => self.cursors.get(&doc.tool),
+        let cursor = match doc.canvas_pointer(position) {
+            CanvasPointer::Rotate => Some(&self.rotation_cursor),
+            CanvasPointer::Grab => Some(&self.grab_cursor),
+            CanvasPointer::Grabbing => Some(&self.grabbing_cursor),
+            CanvasPointer::Default => self.cursors.get(&doc.tool),
         };
         if canvas.cursor().as_ref() != cursor {
             canvas.set_cursor(cursor);

@@ -123,16 +123,10 @@ install -m 755 target/release/maxshot "$HOME/.local/bin/maxshot"
 
 # Desktop Exec has its own quoting rules, independent of the shell.
 escaped=$(printf '%s' "$HOME/.local/bin/maxshot" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&/g; s/%/%%/g')
-cat > "$app_dir/local.maxshot.Maxshot.desktop" <<DESKTOP
-[Desktop Entry]
-Type=Application
-Name=MaxShot
-Comment=Take and annotate screenshots on Wayland
-Comment[ru]=Скриншоты и пометки на Wayland
-Exec="$escaped"
-Icon=applets-screenshooter
-Terminal=false
-Categories=GTK;Utility;
-Keywords=screenshot;capture;скриншот;
-DESKTOP
+while IFS= read -r line; do
+    case "$line" in
+        Exec=*) printf 'Exec="%s"\n' "$escaped" ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done < packaging/local.maxshot.Maxshot.desktop > "$app_dir/local.maxshot.Maxshot.desktop"
 printf 'MaxShot installed at %s. Open MaxShot from your applications menu.\n' "$HOME/.local/bin/maxshot"

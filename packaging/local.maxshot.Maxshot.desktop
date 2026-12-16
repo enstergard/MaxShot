@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MaxShot
+Comment=Take and annotate screenshots on Wayland
+Comment[ru]=Скриншоты и пометки на Wayland
+Exec=/usr/bin/maxshot
+Icon=applets-screenshooter
+Terminal=false
+Categories=GTK;Utility;
+Keywords=screenshot;capture;скриншот;

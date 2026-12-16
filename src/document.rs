@@ -15,11 +15,32 @@ pub enum Tool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextPointer {
+pub enum CanvasPointer {
     Default,
     Grab,
     Grabbing,
     Rotate,
+}
+
+struct SelectionDrag {
+    start: Point,
+    end: Point,
+    frame: Option<Rect>,
+}
+
+impl SelectionDrag {
+    fn rect(&self, bounds: Rect) -> Rect {
+        match self.frame {
+            Some(frame) => Rect {
+                x: (frame.x + (self.end.x - self.start.x).round())
+                    .clamp(bounds.x, bounds.right() - frame.w),
+                y: (frame.y + (self.end.y - self.start.y).round())
+                    .clamp(bounds.y, bounds.bottom() - frame.h),
+                ..frame
+            },
+            None => Rect::from_points(self.start, self.end),
+        }
+    }
 }
 
 pub const COLORS: [(f64, f64, f64); 6] = [
@@ -249,7 +270,7 @@ pub struct Document {
     pub tool: Tool,
     pub color: usize,
     pub width: f64,
-    selection_drag: Option<(Point, Point)>,
+    selection_drag: Option<SelectionDrag>,
     draft: Option<Mark>,
     text_drag: Option<TextDrag>,
     text_input: Option<Rect>,
@@ -288,15 +309,26 @@ impl Document {
         if !self.bounds.contains(point) {
             return false;
         }
-        if self.tool == Tool::Select {
-            self.selection_drag = Some((point, point));
-            return true;
-        }
         if self.tool == Tool::Text {
-            return self.begin_text(point);
+            if self.text_input.is_some() {
+                return false;
+            }
+            if self.begin_text(point) {
+                return true;
+            }
         }
-        if !self.selection.is_some_and(|rect| rect.contains(point)) {
-            return false;
+        let inside = self.selection.is_some_and(|rect| rect.contains(point));
+        if self.tool == Tool::Select || !inside {
+            let frame = self.movable_selection_at(point);
+            if !inside && self.selection.is_some() {
+                self.select_tool(Tool::Select);
+            }
+            self.selection_drag = Some(SelectionDrag {
+                start: point,
+                end: point,
+                frame,
+            });
+            return true;
         }
         let shape = match self.tool {
             Tool::Arrow => Shape::Arrow(point, point),
@@ -313,9 +345,6 @@ impl Document {
     }
 
     fn begin_text(&mut self, point: Point) -> bool {
-        if self.text_input.is_some() {
-            return false;
-        }
         if let Some((index, transform)) = self.rotation_target_at(point) {
             self.text_drag = Some(TextDrag::Transform {
                 index,
@@ -367,20 +396,34 @@ impl Document {
             })
     }
 
-    pub fn text_pointer(&self, point: Option<Point>) -> TextPointer {
+    fn movable_selection_at(&self, point: Point) -> Option<Rect> {
+        self.selection
+            .filter(|rect| *rect != self.bounds && rect.contains(point))
+    }
+
+    pub fn canvas_pointer(&self, point: Option<Point>) -> CanvasPointer {
+        if self.tool == Tool::Select {
+            return match &self.selection_drag {
+                Some(drag) if drag.frame.is_some() => CanvasPointer::Grabbing,
+                None if point.is_some_and(|point| self.movable_selection_at(point).is_some()) => {
+                    CanvasPointer::Grab
+                }
+                _ => CanvasPointer::Default,
+            };
+        }
         if self.tool != Tool::Text || self.text_input.is_some() {
-            return TextPointer::Default;
+            return CanvasPointer::Default;
         }
         match self.text_drag {
-            Some(TextDrag::Transform { rotate: true, .. }) => TextPointer::Rotate,
-            Some(TextDrag::Transform { .. }) => TextPointer::Grabbing,
+            Some(TextDrag::Transform { rotate: true, .. }) => CanvasPointer::Rotate,
+            Some(TextDrag::Transform { .. }) => CanvasPointer::Grabbing,
             None if point.is_some_and(|point| self.rotation_target_at(point).is_some()) => {
-                TextPointer::Rotate
+                CanvasPointer::Rotate
             }
             None if point.is_some_and(|point| self.text_target_at(point).is_some()) => {
-                TextPointer::Grab
+                CanvasPointer::Grab
             }
-            _ => TextPointer::Default,
+            _ => CanvasPointer::Default,
         }
     }
 
@@ -397,8 +440,8 @@ impl Document {
 
     pub fn update(&mut self, point: Point) {
         let point = self.bounds.clamp(point);
-        if let Some((_, end)) = &mut self.selection_drag {
-            *end = point;
+        if let Some(drag) = &mut self.selection_drag {
+            drag.end = point;
         }
         if let Some(draft) = &mut self.draft {
             draft.move_to(point);
@@ -433,8 +476,8 @@ impl Document {
 
     pub fn finish(&mut self, point: Point) -> bool {
         self.update(point);
-        if let Some((start, end)) = self.selection_drag.take() {
-            let rect = Rect::from_points(start, end);
+        if let Some(drag) = self.selection_drag.take() {
+            let rect = drag.rect(self.bounds);
             if rect.w >= 2. && rect.h >= 2. {
                 self.replace_selection(rect.pixels());
             }
@@ -475,6 +518,7 @@ impl Document {
 
     pub fn select_all(&mut self) {
         self.replace_selection(self.bounds);
+        self.tool = Tool::Select;
     }
 
     pub fn select_tool(&mut self, tool: Tool) {
@@ -496,7 +540,6 @@ impl Document {
         self.cancel_drag();
         self.clear_marks();
         self.selection = Some(rect);
-        self.tool = Tool::Arrow;
     }
 
     fn clear_marks(&mut self) {
@@ -662,7 +705,8 @@ impl Document {
 
         let selection = self
             .selection_drag
-            .map(|(a, b)| Rect::from_points(a, b))
+            .as_ref()
+            .map(|drag| drag.rect(self.bounds))
             .or(self.selection);
         cr.set_source_rgba(0.02, 0.03, 0.05, 0.54);
         cr.rectangle(0., 0., self.bounds.w, self.bounds.h);
@@ -777,6 +821,7 @@ mod tests {
         assert!(doc.begin(Point::new(80., 20.)));
         doc.finish(Point::new(120., 60.));
         let original = doc.png().unwrap();
+        doc.select_tool(Tool::Arrow);
         assert!(doc.begin(Point::new(83., 36.)));
         doc.finish(Point::new(117., 36.));
         let annotated = doc.png().unwrap();
@@ -798,12 +843,88 @@ mod tests {
     }
 
     #[test]
+    fn dragging_selection_moves_the_crop_without_changing_its_size() {
+        let image = ImageSurface::create(Format::Rgb24, 200, 80).unwrap();
+        let cr = Context::new(&image).unwrap();
+        cr.set_source_rgb(0., 0., 1.);
+        cr.paint().unwrap();
+        cr.set_source_rgb(0., 1., 0.);
+        cr.rectangle(100., 0., 100., 80.);
+        cr.fill().unwrap();
+        let mut doc = Document::new(image, false);
+
+        let start = Point::new(30., 15.);
+        let end = Point::new(70., 45.);
+        assert!(doc.begin(start));
+        doc.finish(end);
+        assert!(doc.tool == Tool::Select);
+        let original = doc.png().unwrap();
+        let grab = Point::new(45., 30.);
+        assert_eq!(doc.canvas_pointer(Some(grab)), CanvasPointer::Grab);
+        assert_eq!(doc.canvas_pointer(Some(end)), CanvasPointer::Default);
+
+        assert!(doc.begin(grab));
+        doc.update(Point::new(180., 70.));
+        assert_eq!(doc.canvas_pointer(None), CanvasPointer::Grabbing);
+        doc.cancel_drag();
+        assert_eq!(doc.png().unwrap(), original);
+
+        assert!(doc.begin(grab));
+        doc.finish(Point::new(200., 80.));
+        assert_eq!(
+            doc.selection,
+            Some(Rect::from_points(
+                Point::new(160., 50.),
+                Point::new(200., 80.)
+            ))
+        );
+        let mut moved =
+            ImageSurface::create_from_png(&mut Cursor::new(doc.png().unwrap())).unwrap();
+        assert_eq!((moved.width(), moved.height()), (40, 30));
+        let pixel = u32::from_ne_bytes(moved.data().unwrap()[..4].try_into().unwrap());
+        assert_eq!(pixel & 0x00ff_ffff, 0x00ff00);
+
+        assert!(doc.begin(start));
+        doc.finish(end);
+        assert_eq!(doc.png().unwrap(), original);
+        doc.select_tool(Tool::Select);
+        assert!(doc.selection.is_none());
+    }
+
+    #[test]
+    fn pressing_outside_selection_starts_a_new_crop_and_clears_marks() {
+        let image = ImageSurface::create(Format::Rgb24, 200, 80).unwrap();
+        let mut doc = Document::new(image, false);
+        assert!(doc.begin(Point::new(10., 10.)));
+        doc.finish(Point::new(80., 60.));
+        doc.select_tool(Tool::Arrow);
+        assert!(doc.begin(Point::new(20., 25.)));
+        doc.finish(Point::new(65., 40.));
+        assert!(doc.can_undo());
+
+        let outside = Point::new(100., 15.);
+        assert!(doc.begin(outside));
+        assert!(doc.selection.is_none());
+        assert!(doc.tool == Tool::Select);
+        assert!(!doc.can_undo());
+        doc.finish(outside);
+        assert!(doc.selection.is_none());
+
+        assert!(doc.begin(outside));
+        let end = Point::new(40., 70.);
+        doc.finish(end);
+        assert_eq!(doc.selection, Some(Rect::from_points(outside, end)));
+        assert!(doc.marks.is_empty());
+    }
+
+    #[test]
     fn overlapping_selection_starts_with_clean_pixels_and_history() {
         let image = ImageSurface::create(Format::Rgb24, 120, 80).unwrap();
         let mut doc = Document::new(image.clone(), false);
         assert!(doc.begin(Point::new(10., 10.)));
         doc.finish(Point::new(90., 60.));
         let original = doc.png().unwrap();
+        doc.select_tool(Tool::Arrow);
         assert!(doc.begin(Point::new(30., 30.)));
         doc.finish(Point::new(75., 45.));
         let annotated = doc.png().unwrap();
@@ -843,6 +964,7 @@ mod tests {
         let mut doc = Document::new(image.clone(), false);
         assert!(doc.begin(Point::new(10., 10.)));
         doc.finish(Point::new(90., 60.));
+        doc.select_tool(Tool::Arrow);
         assert!(doc.begin(Point::new(30., 30.)));
         doc.finish(Point::new(75., 45.));
         doc.select_tool(Tool::Text);
@@ -941,7 +1063,7 @@ mod tests {
         assert!(doc.delete_selected_text());
         assert!(!doc.delete_selected_text());
         assert_eq!(doc.marks.len(), 1);
-        assert_eq!(doc.text_pointer(Some(moved_to)), TextPointer::Default);
+        assert_eq!(doc.canvas_pointer(Some(moved_to)), CanvasPointer::Default);
         let remaining = doc.png().unwrap();
         assert_ne!(remaining, both);
 
@@ -1021,20 +1143,20 @@ mod tests {
 
         let (_, transform) = doc.active_text().unwrap();
         let (_, handle) = transform.rotation_handle(doc.bounds);
-        assert_eq!(doc.text_pointer(Some(handle)), TextPointer::Rotate);
+        assert_eq!(doc.canvas_pointer(Some(handle)), CanvasPointer::Rotate);
         assert_eq!(
-            doc.text_pointer(Some(transform.center())),
-            TextPointer::Grab
+            doc.canvas_pointer(Some(transform.center())),
+            CanvasPointer::Grab
         );
         assert_eq!(
-            doc.text_pointer(Some(Point::new(1., 1.))),
-            TextPointer::Default
+            doc.canvas_pointer(Some(Point::new(1., 1.))),
+            CanvasPointer::Default
         );
 
         let inside = Point::new(80., 75.);
         let outside = Point::new(300., 95.);
         assert!(doc.begin(inside));
-        assert_eq!(doc.text_pointer(Some(handle)), TextPointer::Grabbing);
+        assert_eq!(doc.canvas_pointer(Some(handle)), CanvasPointer::Grabbing);
         assert!(!doc.finish(outside));
         let (_, moved) = doc.active_text().unwrap();
         assert_eq!(moved.frame.x, 250.);
@@ -1042,10 +1164,10 @@ mod tests {
         assert_eq!(doc.png().unwrap(), clean);
 
         let (_, handle) = moved.rotation_handle(doc.bounds);
-        assert_eq!(doc.text_pointer(Some(handle)), TextPointer::Rotate);
-        assert_eq!(doc.text_pointer(Some(outside)), TextPointer::Grab);
+        assert_eq!(doc.canvas_pointer(Some(handle)), CanvasPointer::Rotate);
+        assert_eq!(doc.canvas_pointer(Some(outside)), CanvasPointer::Grab);
         assert!(doc.begin(handle));
-        assert_eq!(doc.text_pointer(None), TextPointer::Rotate);
+        assert_eq!(doc.canvas_pointer(None), CanvasPointer::Rotate);
         doc.cancel_drag();
 
         assert!(doc.begin(outside));
