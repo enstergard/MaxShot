@@ -321,7 +321,7 @@ impl Document {
         if self.tool == Tool::Select || !inside {
             let frame = self.movable_selection_at(point);
             if !inside && self.selection.is_some() {
-                self.select_tool(Tool::Select);
+                self.reset_selection();
             }
             self.selection_drag = Some(SelectionDrag {
                 start: point,
@@ -478,7 +478,7 @@ impl Document {
         self.update(point);
         if let Some(drag) = self.selection_drag.take() {
             let rect = drag.rect(self.bounds);
-            if rect.w >= 2. && rect.h >= 2. {
+            if rect.w >= 2. && rect.h >= 2. && self.selection != Some(rect) {
                 self.replace_selection(rect.pixels());
             }
         }
@@ -529,11 +529,13 @@ impl Document {
         if tool != Tool::Text {
             self.selected_text = None;
         }
-        if tool == Tool::Select {
-            self.selection = None;
-            self.clear_marks();
-        }
         self.tool = tool;
+    }
+
+    fn reset_selection(&mut self) {
+        self.select_tool(Tool::Select);
+        self.selection = None;
+        self.clear_marks();
     }
 
     fn replace_selection(&mut self, rect: Rect) {
@@ -887,8 +889,6 @@ mod tests {
         assert!(doc.begin(start));
         doc.finish(end);
         assert_eq!(doc.png().unwrap(), original);
-        doc.select_tool(Tool::Select);
-        assert!(doc.selection.is_none());
     }
 
     #[test]
@@ -937,11 +937,20 @@ mod tests {
         doc.undo();
         assert!(doc.can_undo() && doc.can_redo());
 
+        let selection = doc.selection;
         doc.select_tool(Tool::Select);
+        let click = Point::new(30., 30.);
+        assert_eq!(doc.selection, selection);
+        assert_eq!(doc.canvas_pointer(Some(click)), CanvasPointer::Grab);
+        assert!(doc.begin(click));
+        doc.finish(click);
+        assert_eq!(doc.png().unwrap(), annotated);
+        assert!(doc.can_undo() && doc.can_redo());
+
+        doc.reset_selection();
         assert!(doc.selection.is_none());
         assert!(doc.png().is_err());
         assert!(!doc.can_undo() && !doc.can_redo());
-        let click = Point::new(30., 30.);
         assert!(doc.begin(click));
         doc.finish(click);
         assert!(doc.selection.is_none());

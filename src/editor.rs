@@ -49,9 +49,9 @@ struct Screen {
 }
 
 const TOOLS: [(Tool, &str, &str); 6] = [
-    (Tool::Select, "⌗", "Выделение · S"),
-    (Tool::Arrow, "↗", "Стрелка · A"),
-    (Tool::Pen, "✎", "Карандаш · P"),
+    (Tool::Select, "⌗", "Область · S"),
+    (Tool::Arrow, "", "Стрелка · A"),
+    (Tool::Pen, "", "Карандаш · P"),
     (Tool::Rectangle, "□", "Прямоугольник · R"),
     (Tool::Marker, "▰", "Маркер · M"),
     (Tool::Text, "T", "Текст · T"),
@@ -72,12 +72,9 @@ const CSS: &str = "
 .maxshot-bar button:disabled { color: #748198; }
 .maxshot-bar .current { background: #274c5b; border-color: #69d6e8; }
 .maxshot-bar .tool { font-size: 19px; font-weight: bold; }
-.maxshot-bar .pen label { transform: scaleX(-1); }
 .maxshot-bar .swatch { min-width: 18px; min-height: 24px; padding: 2px 3px; }
 .maxshot-bar separator { background: #3b465b; margin: 4px; }
-.maxshot-bar .accent { min-width: 32px; background: #92e4ec; color: #101a26; }
-.maxshot-bar .accent:hover { background: #bdedf2; }
-.maxshot-bar .accent:disabled { background: #303b50; color: #9cabc0; }
+.maxshot-bar button.copy:active { color: #748198; }
 ";
 
 pub fn run(doc: Document, layout: Option<Layout>, display: &gdk::Display) -> Result<()> {
@@ -88,9 +85,11 @@ pub fn run(doc: Document, layout: Option<Layout>, display: &gdk::Display) -> Res
         &css,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+    let toolbar_arrow = toolbar_arrow_texture()?;
+    let pencil = pencil_texture()?;
     let cursors: HashMap<Tool, gdk::Cursor> = TOOLS
         .into_iter()
-        .map(|(tool, _, _)| Ok((tool, tool_cursor(tool)?)))
+        .map(|(tool, _, _)| Ok((tool, tool_cursor(tool, &pencil)?)))
         .collect::<Result<_>>()?;
     let grab_cursor = gdk::Cursor::from_name("grab", cursors.get(&Tool::Text))
         .context("Не удалось создать курсор открытой руки")?;
@@ -113,7 +112,7 @@ pub fn run(doc: Document, layout: Option<Layout>, display: &gdk::Display) -> Res
                 desktop: layout.bounds,
                 monitor: geometry,
             };
-            let view = editor.make_view(Some(screen));
+            let view = editor.make_view(Some(screen), &toolbar_arrow, &pencil);
             view.window.fullscreen_on_monitor(&monitor);
             let weak = Rc::downgrade(&editor);
             monitor.connect_notify_local(Some("geometry"), move |_, _| {
@@ -130,7 +129,7 @@ pub fn run(doc: Document, layout: Option<Layout>, display: &gdk::Display) -> Res
             }
         });
     } else {
-        let view = editor.make_view(None);
+        let view = editor.make_view(None, &toolbar_arrow, &pencil);
         view.window.set_default_size(1120, 720);
         editor.views.borrow_mut().push(view);
     }
@@ -153,7 +152,12 @@ pub fn run(doc: Document, layout: Option<Layout>, display: &gdk::Display) -> Res
 }
 
 impl Editor {
-    fn make_view(self: &Rc<Self>, screen: Option<Screen>) -> EditorView {
+    fn make_view(
+        self: &Rc<Self>,
+        screen: Option<Screen>,
+        toolbar_arrow: &gdk::Texture,
+        pencil: &gdk::Texture,
+    ) -> EditorView {
         let window = gtk::Window::builder()
             .title("MaxShot")
             .decorated(screen.is_none())
@@ -188,8 +192,15 @@ impl Editor {
         for (tool, icon, name) in TOOLS {
             let button = button(&bar, icon, name);
             button.add_css_class("tool");
-            if tool == Tool::Pen {
-                button.add_css_class("pen");
+            let texture = match tool {
+                Tool::Arrow => Some(toolbar_arrow),
+                Tool::Pen => Some(pencil),
+                _ => None,
+            };
+            if let Some(texture) = texture {
+                let image = gtk::Image::from_paintable(Some(texture));
+                image.set_pixel_size(TOOL_ICON_SIZE);
+                button.set_child(Some(&image));
             }
             self.action(&button, move |editor, _| editor.select_tool(tool));
             tools.push((tool, button));
@@ -264,7 +275,7 @@ impl Editor {
             "edit-copy-symbolic",
             "Копировать снимок · Ctrl+C / Enter",
         );
-        copy.add_css_class("accent");
+        copy.add_css_class("copy");
         self.action(&copy, |editor, window| editor.copy(window));
         let save = icon_button(&bar, "document-save-symbolic", "Сохранить PNG · Ctrl+S");
         self.action(&save, |editor, window| editor.save(window));
@@ -678,6 +689,9 @@ impl Editor {
         if self.doc.borrow().selection.is_none() {
             return;
         }
+        for view in self.views.borrow().iter() {
+            view.copy.set_sensitive(false);
+        }
         let result = (|| -> Result<()> {
             let png = self.doc.borrow().png()?;
             let provider =
@@ -692,7 +706,10 @@ impl Editor {
                 self.clipboard_owner.set(true);
                 self.loop_.quit();
             }
-            Err(error) => show_error(window, "Не удалось скопировать снимок", &error),
+            Err(error) => {
+                self.refresh();
+                show_error(window, "Не удалось скопировать снимок", &error);
+            }
         }
     }
 
@@ -755,7 +772,71 @@ impl Editor {
     }
 }
 
-fn tool_cursor(tool: Tool) -> Result<gdk::Cursor> {
+const TOOL_ICON_SIZE: i32 = 19;
+const PENCIL_TIP: (i32, i32) = (3, 15);
+
+fn toolbar_arrow_texture() -> Result<gdk::Texture> {
+    let surface =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, TOOL_ICON_SIZE, TOOL_ICON_SIZE)?;
+    let cr = cairo::Context::new(&surface)?;
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.set_source_rgb(0.95, 0.96, 0.98);
+    cr.set_line_width(1.8);
+    cr.move_to(3.8, 14.4);
+    cr.line_to(14.4, 3.8);
+    cr.move_to(8.7, 3.8);
+    cr.line_to(14.4, 3.8);
+    cr.line_to(14.4, 9.5);
+    cr.stroke()?;
+    texture_from_surface(&surface)
+}
+
+fn pencil_texture() -> Result<gdk::Texture> {
+    let surface =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, TOOL_ICON_SIZE, TOOL_ICON_SIZE)?;
+    let cr = cairo::Context::new(&surface)?;
+    let (tip_x, tip_y) = (f64::from(PENCIL_TIP.0), f64::from(PENCIL_TIP.1));
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.move_to(tip_x, tip_y);
+    cr.line_to(4.2, 10.8);
+    cr.line_to(11.8, 3.2);
+    cr.line_to(14.8, 6.2);
+    cr.line_to(7.2, 13.8);
+    cr.close_path();
+    cr.set_source_rgb(0.10, 0.13, 0.19);
+    cr.set_line_width(2.);
+    cr.stroke_preserve()?;
+    cr.set_source_rgb(0.97, 0.98, 0.99);
+    cr.fill()?;
+
+    cr.move_to(tip_x, tip_y);
+    cr.line_to(4.2, 10.8);
+    cr.line_to(7.2, 13.8);
+    cr.close_path();
+    cr.set_source_rgb(0.84, 0.86, 0.89);
+    cr.fill()?;
+    cr.move_to(tip_x, tip_y);
+    cr.line_to(3.5, 13.3);
+    cr.line_to(4.7, 14.5);
+    cr.close_path();
+    cr.set_source_rgb(0.22, 0.28, 0.36);
+    cr.fill()?;
+
+    cr.set_source_rgb(0.38, 0.42, 0.49);
+    cr.set_line_width(0.65);
+    cr.move_to(10.9, 4.1);
+    cr.line_to(13.9, 7.1);
+    cr.move_to(9.8, 5.2);
+    cr.line_to(12.8, 8.2);
+    cr.move_to(5.5, 11.6);
+    cr.line_to(10.4, 6.7);
+    cr.stroke()?;
+
+    texture_from_surface(&surface)
+}
+
+fn tool_cursor(tool: Tool, pencil: &gdk::Texture) -> Result<gdk::Cursor> {
     let (paths, hotspot, solid): (&[&[(f64, f64)]], _, _) = match tool {
         Tool::Select => (
             &[
@@ -784,17 +865,14 @@ fn tool_cursor(tool: Tool) -> Result<gdk::Cursor> {
             (3, 3),
             false,
         ),
-        Tool::Pen => (
-            &[&[
-                (3., 15.),
-                (4.2, 10.8),
-                (11.8, 3.2),
-                (14.8, 6.2),
-                (7.2, 13.8),
-            ]],
-            (3, 15),
-            true,
-        ),
+        Tool::Pen => {
+            return Ok(gdk::Cursor::from_texture(
+                pencil,
+                PENCIL_TIP.0,
+                PENCIL_TIP.1,
+                None,
+            ));
+        }
         Tool::Rectangle => (
             &[&[(3.5, 4.5), (15.5, 4.5), (15.5, 14.5), (3.5, 14.5)]],
             (3, 4),
@@ -848,16 +926,11 @@ fn tool_cursor(tool: Tool) -> Result<gdk::Cursor> {
         cr.set_line_width(if tool == Tool::Select { 1.8 } else { 1.15 });
         cr.stroke()?;
     }
-    let seam = match tool {
-        Tool::Pen => Some(((10., 5.), (13., 8.))),
-        Tool::Marker => Some(((6., 9.8), (9.9, 13.7))),
-        _ => None,
-    };
-    if let Some(((x1, y1), (x2, y2))) = seam {
+    if tool == Tool::Marker {
         cr.set_source_rgba(0.08, 0.11, 0.16, 0.8);
         cr.set_line_width(1.);
-        cr.move_to(x1, y1);
-        cr.line_to(x2, y2);
+        cr.move_to(6., 9.8);
+        cr.line_to(9.9, 13.7);
         cr.stroke()?;
     }
 
@@ -885,10 +958,18 @@ fn rotation_cursor() -> Result<gdk::Cursor> {
 }
 
 fn cursor_from_surface(surface: &cairo::ImageSurface, (x, y): (i32, i32)) -> Result<gdk::Cursor> {
+    Ok(gdk::Cursor::from_texture(
+        &texture_from_surface(surface)?,
+        x,
+        y,
+        None,
+    ))
+}
+
+fn texture_from_surface(surface: &cairo::ImageSurface) -> Result<gdk::Texture> {
     let mut png = Vec::new();
     surface.write_to_png(&mut png)?;
-    let texture = gdk::Texture::from_bytes(&glib::Bytes::from_owned(png))?;
-    Ok(gdk::Cursor::from_texture(&texture, x, y, None))
+    Ok(gdk::Texture::from_bytes(&glib::Bytes::from_owned(png))?)
 }
 
 fn make_view(image: Rect, screen: Option<Screen>, width: i32, height: i32) -> View {
