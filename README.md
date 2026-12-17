@@ -4,14 +4,16 @@ MaxShot — скриншотер на Rust и GTK 4 для Wayland. Выдели
 
 ## Установка на Fedora и Ubuntu
 
-Готовые пакеты для Fedora 44 и Ubuntu 26.04 LTS устанавливают MaxShot и ярлык в меню приложений. Менеджер пакетов сам загрузит недостающие зависимости. Откройте терминал в папке со скачанным файлом и выполните команду для своей системы.
+Готовые пакеты для Fedora 44 и Ubuntu 26.04 LTS устанавливают MaxShot и ярлык в меню приложений. Менеджер пакетов сам загрузит недостающие зависимости. Скачайте пакет для своей системы в разделе [GitHub Releases](https://github.com/enstergard/MaxShot/releases).
+
+Откройте терминал в папке со скачанным файлом и выполните команду для своей системы.
 
 ```sh
 # Fedora 44, x86_64
-sudo dnf install ./maxshot-0.2.1-1.fc44.x86_64.rpm
+sudo dnf install ./maxshot-0.2.2-1.fc44.x86_64.rpm
 
 # Ubuntu 26.04, amd64
-sudo apt install ./maxshot_0.2.1-1ubuntu26.04_amd64.deb
+sudo apt install ./maxshot_0.2.2-1ubuntu26.04_amd64.deb
 ```
 
 Бинарник из пакета находится в `/usr/bin/maxshot`. Если раньше MaxShot устанавливался скриптом, старый ярлык в `~/.local/share/applications/` может открывать `~/.local/bin/maxshot`. Чтобы меню использовало системный ярлык, уберите пользовательский файл `local.maxshot.Maxshot.desktop` из этой папки.
@@ -29,15 +31,6 @@ cd MaxShot
 ```
 
 Установщик использует `sudo`, если нужно поставить системные пакеты. Он проверяет наличие Rust, при необходимости устанавливает его, собирает MaxShot по `Cargo.lock` и добавляет приложение в меню. Бинарный файл находится в `~/.local/bin/maxshot`. Для обновления выполните `git pull --ff-only` в каталоге репозитория и ещё раз запустите установщик. Если системные зависимости уже установлены, можно использовать `./scripts/install-local.sh --skip-system-deps`.
-
-### Сборка пакетов
-
-Из корня репозитория запустите сборку через Docker с BuildKit. Пакеты появятся в `dist/`.
-
-```sh
-docker build -f packaging/Containerfile --target rpm --output type=local,dest=dist .
-docker build -f packaging/Containerfile --target deb --output type=local,dest=dist .
-```
 
 ## Выделение области по Print Screen
 
